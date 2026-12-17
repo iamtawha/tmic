@@ -1,0 +1,61 @@
+{
+  "skills": {
+    "android-jni-security": {
+      "commit": "8e780adf75c24cefcd8d0f239c4b9cd0a4227724",
+      "computedHash": "1672df7760ad046f3e8e1ef54bb4ec7975ab47d1fc5a55830644dc73fe0e5f9b",
+      "skillPath": "security/android-jni-security/SKILL.md",
+      "source": "android/skills",
+      "sourceType": "github"
+    },
+    "android-permissions-security": {
+      "commit": "8e780adf75c24cefcd8d0f239c4b9cd0a4227724",
+      "computedHash": "25bb4b31b2d286e2d30ff9d8ea4e86e6b907e7ffa42abcf88ecf4cfbfa3ebbe9",
+      "skillPath": "security/android-permissions-security/SKILL.md",
+      "source": "android/skills",
+      "sourceType": "github"
+    },
+    "edge-to-edge": {
+      "commit": "8e780adf75c24cefcd8d0f239c4b9cd0a4227724",
+      "computedHash": "954c391ab845f97ce160c04c3944d6c6da3c7ad0385970353b314ee2a3aabea2",
+      "skillPath": "system/edge-to-edge/SKILL.md",
+      "source": "android/skills",
+      "sourceType": "github"
+    },
+    "jetpack-compose-performance": {
+      "commit": "8e780adf75c24cefcd8d0f239c4b9cd0a4227724",
+      "computedHash": "22e1854b3bd77e3619c1ccc72137bc13b338b474839e8e81409707933411b61a",
+      "skillPath": "jetpack-compose/jetpack-compose-performance/SKILL.md",
+      "source": "android/skills",
+      "sourceType": "github"
+    },
+    "rust-borrow-semantics": {
+      "commit": "0c377507618fcff192030dc78d9737c247668523",
+      "computedHash": "f9d1b642e7fb5ae635bd1178650a89140099e0ade93a55c30487f5668416d033",
+      "skillPath": "skills/rust-borrow-semantics/SKILL.md",
+      "source": "po4yka/rust-skills",
+      "sourceType": "github"
+    },
+    "rust-compiler-errors": {
+      "commit": "0c377507618fcff192030dc78d9737c247668523",
+      "computedHash": "e75244e0bc3d452b921fd48c44c1b5bd917861f52e24c6719fb28ef93047610d",
+      "skillPath": "skills/rust-compiler-errors/SKILL.md",
+      "source": "po4yka/rust-skills",
+      "sourceType": "github"
+    },
+    "rust-crate-architecture": {
+      "commit": "0c377507618fcff192030dc78d9737c247668523",
+      "computedHash": "3e716d931ddc082a4996255f71b72e1547a6590f7dc5893da746ad0a8681c844",
+      "skillPath": "skills/rust-crate-architecture/SKILL.md",
+      "source": "po4yka/rust-skills",
+      "sourceType": "github"
+    },
+    "rust-unsafe": {
+      "commit": "0c377507618fcff192030dc78d9737c247668523",
+      "computedHash": "b1f26363b48464c3c9d2e84f6649c02d6d756ec4c304db9488e2abc3bb609134",
+      "skillPath": "skills/rust-unsafe/SKILL.md",
+      "source": "po4yka/rust-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
