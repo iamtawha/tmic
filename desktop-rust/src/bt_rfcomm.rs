@@ -7,6 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use audiopus::coder::Decoder as OpusDecoder;
+use audiopus::packet::Packet as OpusPacket;
 use audiopus::{Channels, MutSignals, SampleRate};
 use ringbuf::traits::Producer;
 use ringbuf::HeapProd;
@@ -16,9 +17,9 @@ use windows::Win32::Devices::Bluetooth::{
 };
 use windows::Win32::Networking::WinSock::{
     accept, bind, closesocket, getsockname, listen, recv, setsockopt, socket, WSACleanup,
-    WSAGetLastError, WSASetServiceW, WSAStartup, BLOB, CSADDR_INFO, INVALID_SOCKET,
-    RNRSERVICE_DELETE, RNRSERVICE_REGISTER, SOCKET, SOCKET_ADDRESS, SOCKET_ERROR, SOL_SOCKET,
-    SO_RCVTIMEO, WSADATA, WSAQUERYSETW,
+    WSAGetLastError, WSASetServiceW, WSAStartup, CSADDR_INFO, INVALID_SOCKET,
+    RNRSERVICE_DELETE, RNRSERVICE_REGISTER, SEND_RECV_FLAGS, SOCKET, SOCKET_ADDRESS,
+    SOCKET_ERROR, SOL_SOCKET, SO_RCVTIMEO, WINSOCK_SOCKET_TYPE, WSADATA, WSAQUERYSETW,
 };
 
 use crate::audio_out::AudioStats;
@@ -127,11 +128,10 @@ fn accept_and_stream(
     pcm_scratch: &mut [f32],
     recv_buf: &mut [u8],
 ) -> Result<(), String> {
-    let raw_listen = unsafe { socket(AF_BTH as i32, 1, BTHPROTO_RFCOMM as i32) };
-    if raw_listen == INVALID_SOCKET {
-        let err = unsafe { WSAGetLastError().0 };
-        return Err(format!("socket(AF_BTH) failed: WSA error {err}"));
+    let raw_listen = unsafe {
+        socket(AF_BTH as i32, WINSOCK_SOCKET_TYPE(1), BTHPROTO_RFCOMM as i32)
     }
+    .map_err(|e| format!("socket(AF_BTH) failed: {e}"))?;
     let listen_sock = SocketGuard(raw_listen);
 
     // 1-second accept/recv timeout so shutdown flag is checked regularly
@@ -146,7 +146,7 @@ fn accept_and_stream(
         );
     }
 
-    let mut bind_addr = SOCKADDR_BTH {
+    let bind_addr = SOCKADDR_BTH {
         addressFamily: AF_BTH,
         btAddr: 0,
         serviceClassId: GUID::zeroed(),
@@ -185,9 +185,9 @@ fn accept_and_stream(
     }
 
     let _sdp = register_sdp_service(&mut local_addr)?;
+    let port = local_addr.port;
     println!(
-        "[bt] RFCOMM listening on channel {} (UUID: {})",
-        local_addr.port, RFCOMM_SERVICE_UUID_STR
+        "[bt] RFCOMM listening on channel {port} (UUID: {RFCOMM_SERVICE_UUID_STR})"
     );
 
     // Wait for Android client connection
@@ -195,14 +195,15 @@ fn accept_and_stream(
         if shutdown.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let client = unsafe { accept(listen_sock.0, None, None) };
-        if client != INVALID_SOCKET {
-            break SocketGuard(client);
-        }
-        let err = unsafe { WSAGetLastError().0 };
-        // WSAETIMEDOUT = 10060
-        if err != 10060 {
-            return Err(format!("accept failed: WSA error {err}"));
+        match unsafe { accept(listen_sock.0, None, None) } {
+            Ok(client) => break SocketGuard(client),
+            Err(_) => {
+                let err = unsafe { WSAGetLastError().0 };
+                // WSAETIMEDOUT = 10060
+                if err != 10060 {
+                    return Err(format!("accept failed: WSA error {err}"));
+                }
+            }
         }
     };
 
@@ -219,7 +220,7 @@ fn accept_and_stream(
     deframer.reset();
 
     while !shutdown.load(Ordering::Relaxed) {
-        let n = unsafe { recv(client_sock.0, recv_buf, 0) };
+        let n = unsafe { recv(client_sock.0, recv_buf, SEND_RECV_FLAGS(0)) };
         if n == 0 {
             println!("[bt] Client disconnected.");
             return Ok(());
@@ -239,9 +240,16 @@ fn accept_and_stream(
                 continue;
             }
 
-            let out_signals = MutSignals::try_from(pcm_scratch)
+            let opus_pkt = match OpusPacket::try_from(pkt.payload.as_slice()) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("[opus] invalid packet seq {}: {e:?}", pkt.seq);
+                    continue;
+                }
+            };
+            let out_signals = MutSignals::try_from(&mut *pcm_scratch)
                 .map_err(|e| format!("Invalid PCM scratch buffer: {e:?}"))?;
-            match decoder.decode_float(Some(&pkt.payload), out_signals, false) {
+            match decoder.decode_float(Some(opus_pkt), out_signals, false) {
                 Ok(decoded_samples) => {
                     let samples = &pcm_scratch[..decoded_samples];
                     let _ = prod.push_slice(samples);
@@ -312,7 +320,7 @@ fn set_sdp_service(
         iProtocol: BTHPROTO_RFCOMM as i32,
     };
 
-    let mut qs = WSAQUERYSETW {
+    let qs = WSAQUERYSETW {
         dwSize: size_of::<WSAQUERYSETW>() as u32,
         lpszServiceInstanceName: PWSTR(name_utf16.as_mut_ptr()),
         lpServiceClassId: guid,
@@ -320,7 +328,7 @@ fn set_sdp_service(
         lpszComment: PWSTR(comment_utf16.as_mut_ptr()),
         dwNumberOfCsAddrs: 1,
         lpcsaBuffer: &mut csaddr,
-        lpBlob: std::ptr::null_mut::<BLOB>(),
+        lpBlob: std::ptr::null_mut(),
         ..Default::default()
     };
 

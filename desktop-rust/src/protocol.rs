@@ -13,9 +13,11 @@ pub const MAX_OPUS_PAYLOAD: usize = 1024;
 pub const SAMPLE_RATE: u32 = 48_000;
 
 /// Locked channel count (Mono).
+#[allow(dead_code)]
 pub const CHANNELS: u16 = 1;
 
 /// 10 ms frame size in samples at 48 kHz.
+#[allow(dead_code)]
 pub const FRAME_SAMPLES_10MS: usize = 480;
 
 /// 20 ms frame size in samples at 48 kHz.
