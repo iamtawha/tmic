@@ -34,9 +34,6 @@ jobs:
           java-version: "17"
       - name: Install Android NDK & CMake
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-35" "ndk;27.0.12077973" "cmake;3.22.1"
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.11.1"
       - name: Build Android Release APK
         working-directory: android-app
         run: gradle assembleRelease --no-daemon
