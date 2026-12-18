@@ -2,7 +2,9 @@
 #include <oboe/Oboe.h>
 #include <opus.h>
 #include <android/log.h>
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -17,7 +19,7 @@ constexpr int32_t kSampleRate = 48000;
 constexpr int32_t kChannelCount = 1;
 constexpr int32_t kFrameSamples = 480; // 10 ms @ 48 kHz
 constexpr int32_t kMaxOpusBytes = 1024;
-constexpr int32_t kOpusBitrate = 48000;
+constexpr int32_t kOpusBitrate = 96000; // 96 kbps Fullband studio voice
 
 class NativeAudioEngine : public oboe::AudioStreamDataCallback {
 public:
@@ -45,25 +47,44 @@ public:
 
     bool start() {
         int err = OPUS_OK;
-        encoder_ = opus_encoder_create(kSampleRate, kChannelCount, OPUS_APPLICATION_VOIP, &err);
+        encoder_ = opus_encoder_create(kSampleRate, kChannelCount, OPUS_APPLICATION_AUDIO, &err);
         if (err != OPUS_OK || !encoder_) {
             LOGE("opus_encoder_create failed: %d", err);
             return false;
         }
         opus_encoder_ctl(encoder_, OPUS_SET_BITRATE(kOpusBitrate));
+        opus_encoder_ctl(encoder_, OPUS_SET_BANDWIDTH(OPUS_BANDWIDTH_FULLBAND));
         opus_encoder_ctl(encoder_, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+        opus_encoder_ctl(encoder_, OPUS_SET_COMPLEXITY(10));
 
-        oboe::AudioStreamBuilder builder;
-        builder.setDirection(oboe::Direction::Input)
-            ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
-            ->setSharingMode(oboe::SharingMode::Exclusive)
-            ->setFormat(oboe::AudioFormat::Float)
-            ->setChannelCount(kChannelCount)
-            ->setSampleRate(kSampleRate)
-            ->setFramesPerDataCallback(kFrameSamples)
-            ->setDataCallback(this);
+        // Prefer Unprocessed so Android OS doesn't double-process/mangle mic before Windows DSP
+        const oboe::InputPreset presets[] = {
+            oboe::InputPreset::Unprocessed,
+            oboe::InputPreset::VoiceRecognition,
+            oboe::InputPreset::Generic,
+        };
 
-        oboe::Result result = builder.openStream(stream_);
+        oboe::Result result = oboe::Result::ErrorInternal;
+        for (auto preset : presets) {
+            oboe::AudioStreamBuilder builder;
+            builder.setDirection(oboe::Direction::Input)
+                ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+                ->setSharingMode(oboe::SharingMode::Exclusive)
+                ->setInputPreset(preset)
+                ->setFormat(oboe::AudioFormat::Float)
+                ->setChannelCount(kChannelCount)
+                ->setSampleRate(kSampleRate)
+                ->setFramesPerDataCallback(kFrameSamples)
+                ->setDataCallback(this);
+
+            result = builder.openStream(stream_);
+            if (result == oboe::Result::OK && stream_) {
+                LOGI("Opened Oboe stream with InputPreset=%d", static_cast<int>(preset));
+                break;
+            }
+            stream_.reset();
+        }
+
         if (result != oboe::Result::OK || !stream_) {
             LOGE("Oboe openStream failed: %s", oboe::convertToText(result));
             return false;
@@ -75,7 +96,7 @@ public:
             return false;
         }
 
-        LOGI("Oboe stream started: %d Hz, framesPerBurst=%d",
+        LOGI("Oboe started: %d Hz, framesPerBurst=%d",
              stream_->getSampleRate(), stream_->getFramesPerBurst());
         return true;
     }
@@ -86,10 +107,18 @@ public:
             stream_->close();
             stream_.reset();
         }
+        peak_.store(0.0f, std::memory_order_relaxed);
     }
 
     void setMuted(bool muted) {
         muted_.store(muted, std::memory_order_relaxed);
+        if (muted) {
+            peak_.store(0.0f, std::memory_order_relaxed);
+        }
+    }
+
+    float peak() const {
+        return peak_.load(std::memory_order_relaxed);
     }
 
     oboe::DataCallbackResult onAudioReady(
@@ -100,6 +129,7 @@ public:
         const bool isMuted = muted_.load(std::memory_order_relaxed);
 
         int32_t offset = 0;
+        float blockPeak = 0.0f;
         while (offset < numFrames) {
             int32_t needed = kFrameSamples - accumPos_;
             int32_t available = numFrames - offset;
@@ -108,15 +138,22 @@ public:
             if (isMuted) {
                 std::memset(pcmAccum_.data() + accumPos_, 0, sizeof(float) * toCopy);
             } else {
-                std::memcpy(pcmAccum_.data() + accumPos_, input + offset, sizeof(float) * toCopy);
+                for (int32_t i = 0; i < toCopy; ++i) {
+                    float s = input[offset + i];
+                    pcmAccum_[accumPos_ + i] = s;
+                    float a = std::fabs(s);
+                    if (a > blockPeak) blockPeak = a;
+                }
             }
 
             accumPos_ += toCopy;
             offset += toCopy;
 
             if (accumPos_ == kFrameSamples) {
+                peak_.store(isMuted ? 0.0f : blockPeak, std::memory_order_relaxed);
                 encodeAndEmit();
                 accumPos_ = 0;
+                blockPeak = 0.0f;
             }
         }
         return oboe::DataCallbackResult::Continue;
@@ -167,6 +204,7 @@ private:
     std::shared_ptr<oboe::AudioStream> stream_;
     OpusEncoder* encoder_ = nullptr;
     std::atomic<bool> muted_{false};
+    std::atomic<float> peak_{0.0f};
     std::vector<float> pcmAccum_;
     std::vector<unsigned char> opusOut_;
     int32_t accumPos_ = 0;
@@ -220,6 +258,11 @@ Java_com_airmic_app_NativeAudioBridge_nativeSetMuted(
     if (gEngine) {
         gEngine->setMuted(muted == JNI_TRUE);
     }
+}
+
+JNIEXPORT jfloat JNICALL
+Java_com_airmic_app_NativeAudioBridge_nativeGetPeak(JNIEnv* /*env*/, jobject /*thiz*/) {
+    return gEngine ? gEngine->peak() : 0.0f;
 }
 
 } // extern "C"

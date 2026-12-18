@@ -49,6 +49,7 @@ class MicForegroundService : Service() {
 
         val isStreaming = AtomicBoolean(false)
         val isMuted = AtomicBoolean(false)
+        val livePeakBits = AtomicInteger(0)
     }
 
     private var bridge: NativeAudioBridge? = null
@@ -125,6 +126,7 @@ class MicForegroundService : Service() {
 
         val nativeBridge = NativeAudioBridge { opusFrame ->
             if (!isStreaming.get()) return@NativeAudioBridge
+            bridge?.let { livePeakBits.set(java.lang.Float.floatToRawIntBits(it.nativeGetPeak())) }
             val seq = seqCounter.getAndIncrement() and 0xFFFF
             val packet = AudioProtocol.framePacket(seq, opusFrame)
 
@@ -262,6 +264,7 @@ class MicForegroundService : Service() {
 
     private fun stopStreaming() {
         isStreaming.set(false)
+        livePeakBits.set(0)
         bridge?.nativeStop()
         bridge = null
         closeTransportSockets()

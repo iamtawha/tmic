@@ -39,9 +39,13 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -172,6 +176,16 @@ private fun AirMicScreen(
     onTogglePtt: (Boolean) -> Unit,
 ) {
     val view = LocalView.current
+    var livePeak by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(streaming, muted) {
+        while (streaming && !muted) {
+            livePeak = java.lang.Float.intBitsToFloat(MicForegroundService.livePeakBits.get())
+                .coerceIn(0f, 1f)
+            delay(50)
+        }
+        livePeak = 0f
+    }
+
     val cardBg = Color(0xFF0D1017)
     val cardBorder = Color(0xFF1E2433)
     val emerald = Color(0xFF10B981)
@@ -329,8 +343,8 @@ private fun AirMicScreen(
                 modifier = Modifier
                     .size(184.dp)
                     .clip(CircleShape)
-                    .background(ringColor.copy(alpha = 0.12f))
-                    .padding(10.dp)
+                    .background(ringColor.copy(alpha = (0.10f + livePeak * 0.35f).coerceAtMost(0.45f)))
+                    .padding((12f - livePeak * 6f).coerceIn(5f, 12f).dp)
                     .clip(CircleShape)
                     .background(circleColor)
                     .border(2.5.dp, ringColor, CircleShape)

@@ -1,10 +1,12 @@
-//! Zero-allocation real-time DSP engine (Thread 2).
+//! Zero-allocation studio-grade real-time DSP engine (Thread 2).
 //!
 //! Processing order:
-//! 1. Noise Gate
-//! 2. AI Noise Cancellation (`nnnoiseless` RNNoise, 480-sample / 10 ms frames)
-//! 3. AGC & Dynamic Range Compressor + Safety Limiter
-//! 4. Voice Clarity & EQ (80 Hz HPF + 3-band EQ presets)
+//! 1. Input Gain
+//! 2. High-Pass Filter (80 Hz rumble cut)
+//! 3. AI Noise Cancellation (`nnnoiseless` RNNoise + Wet/Dry Mix + VAD telemetry)
+//! 4. VAD-Assisted Smooth Noise Gate
+//! 5. Tamed AGC & Soft-Knee Peak Limiter
+//! 6. 3-Band Voice Clarity EQ (Bass / Mid / Treble + Presets)
 
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
@@ -36,12 +38,12 @@ impl EqPreset {
     }
 
     /// Returns `(low_db, mid_db, high_db)` shelf/peaking gains.
-    const fn gains_db(self) -> (f32, f32, f32) {
+    pub const fn gains_db(self) -> (f32, f32, f32) {
         match self {
             Self::Neutral => (0.0, 0.0, 0.0),
-            Self::MeetingClarity => (-3.0, 3.5, 4.0),
-            Self::PodcastWarmth => (3.0, 1.0, 2.0),
-            Self::DiscordClean => (-4.0, 2.5, 3.0),
+            Self::MeetingClarity => (-1.5, 2.5, 1.5),
+            Self::PodcastWarmth => (2.5, 1.0, 1.0),
+            Self::DiscordClean => (-1.0, 2.0, 0.5),
         }
     }
 }
@@ -50,31 +52,55 @@ impl EqPreset {
 #[derive(Debug)]
 pub struct DspConfig {
     pub muted: AtomicBool,
+    pub monitor_enabled: AtomicBool,
     pub bypass: AtomicBool,
+    pub input_gain_db_bits: AtomicU32,
     pub gate_enabled: AtomicBool,
     pub gate_threshold_db_bits: AtomicU32,
     pub denoise_enabled: AtomicBool,
+    pub denoise_mix_bits: AtomicU32,
     pub agc_enabled: AtomicBool,
     pub eq_enabled: AtomicBool,
     pub eq_preset: AtomicU8,
+    pub eq_low_db_bits: AtomicU32,
+    pub eq_mid_db_bits: AtomicU32,
+    pub eq_high_db_bits: AtomicU32,
+    pub vad_active: AtomicBool,
 }
 
 impl Default for DspConfig {
     fn default() -> Self {
+        let (low, mid, high) = EqPreset::DiscordClean.gains_db();
         Self {
             muted: AtomicBool::new(false),
+            monitor_enabled: AtomicBool::new(false),
             bypass: AtomicBool::new(false),
+            input_gain_db_bits: AtomicU32::new((3.0_f32).to_bits()),
             gate_enabled: AtomicBool::new(true),
-            gate_threshold_db_bits: AtomicU32::new((-48.0_f32).to_bits()),
+            gate_threshold_db_bits: AtomicU32::new((-46.0_f32).to_bits()),
             denoise_enabled: AtomicBool::new(true),
+            denoise_mix_bits: AtomicU32::new((0.85_f32).to_bits()),
             agc_enabled: AtomicBool::new(true),
             eq_enabled: AtomicBool::new(true),
             eq_preset: AtomicU8::new(EqPreset::DiscordClean as u8),
+            eq_low_db_bits: AtomicU32::new(low.to_bits()),
+            eq_mid_db_bits: AtomicU32::new(mid.to_bits()),
+            eq_high_db_bits: AtomicU32::new(high.to_bits()),
+            vad_active: AtomicBool::new(false),
         }
     }
 }
 
 impl DspConfig {
+    pub fn input_gain_db(&self) -> f32 {
+        f32::from_bits(self.input_gain_db_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn set_input_gain_db(&self, db: f32) {
+        self.input_gain_db_bits
+            .store(db.clamp(-12.0, 18.0).to_bits(), Ordering::Relaxed);
+    }
+
     pub fn gate_threshold_db(&self) -> f32 {
         f32::from_bits(self.gate_threshold_db_bits.load(Ordering::Relaxed))
     }
@@ -84,38 +110,74 @@ impl DspConfig {
             .store(db.clamp(-80.0, -10.0).to_bits(), Ordering::Relaxed);
     }
 
+    pub fn denoise_mix(&self) -> f32 {
+        f32::from_bits(self.denoise_mix_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn set_denoise_mix(&self, mix: f32) {
+        self.denoise_mix_bits
+            .store(mix.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
     pub fn eq_preset(&self) -> EqPreset {
         EqPreset::from_u8(self.eq_preset.load(Ordering::Relaxed))
     }
 
     pub fn set_eq_preset(&self, preset: EqPreset) {
         self.eq_preset.store(preset as u8, Ordering::Relaxed);
+        let (l, m, h) = preset.gains_db();
+        self.eq_low_db_bits.store(l.to_bits(), Ordering::Relaxed);
+        self.eq_mid_db_bits.store(m.to_bits(), Ordering::Relaxed);
+        self.eq_high_db_bits.store(h.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn eq_bands_db(&self) -> (f32, f32, f32) {
+        (
+            f32::from_bits(self.eq_low_db_bits.load(Ordering::Relaxed)),
+            f32::from_bits(self.eq_mid_db_bits.load(Ordering::Relaxed)),
+            f32::from_bits(self.eq_high_db_bits.load(Ordering::Relaxed)),
+        )
+    }
+
+    pub fn set_eq_bands_db(&self, low: f32, mid: f32, high: f32) {
+        self.eq_low_db_bits.store(low.clamp(-12.0, 12.0).to_bits(), Ordering::Relaxed);
+        self.eq_mid_db_bits.store(mid.clamp(-12.0, 12.0).to_bits(), Ordering::Relaxed);
+        self.eq_high_db_bits.store(high.clamp(-12.0, 12.0).to_bits(), Ordering::Relaxed);
     }
 }
 
-/// Simple attack/release Noise Gate with smooth gain transitions.
+/// VAD-assisted Noise Gate with smooth attack/release & hysteresis.
 struct NoiseGate {
     envelope: f32,
     gain: f32,
     attack_coeff: f32,
     release_coeff: f32,
+    vad_hold_frames: u8,
 }
 
 impl NoiseGate {
     fn new(sample_rate: f32) -> Self {
-        // ~2 ms attack, ~80 ms release
         Self {
             envelope: 0.0,
             gain: 0.0,
             attack_coeff: (-1.0 / (0.002 * sample_rate)).exp(),
-            release_coeff: (-1.0 / (0.080 * sample_rate)).exp(),
+            release_coeff: (-1.0 / (0.140 * sample_rate)).exp(),
+            vad_hold_frames: 0,
         }
     }
 
     #[inline]
-    fn process_block(&mut self, samples: &mut [f32], threshold_db: f32) {
+    fn process_block(&mut self, samples: &mut [f32], threshold_db: f32, vad_prob: Option<f32>) {
         let open_thresh = db_to_linear(threshold_db);
-        let close_thresh = db_to_linear(threshold_db - 4.0); // 4 dB hysteresis
+        let close_thresh = db_to_linear(threshold_db - 5.0);
+
+        if let Some(vad) = vad_prob {
+            if vad >= 0.40 {
+                self.vad_hold_frames = 18; // ~180 ms hangover for natural word tails
+            } else if self.vad_hold_frames > 0 {
+                self.vad_hold_frames -= 1;
+            }
+        }
 
         for s in samples.iter_mut() {
             let level = s.abs();
@@ -126,7 +188,8 @@ impl NoiseGate {
             };
             self.envelope = env_coeff * self.envelope + (1.0 - env_coeff) * level;
 
-            let target_gain = if self.envelope >= open_thresh {
+            let vad_open = vad_prob.is_some() && self.vad_hold_frames > 0;
+            let target_gain = if self.envelope >= open_thresh || vad_open {
                 1.0
             } else if self.envelope <= close_thresh {
                 0.0
@@ -145,7 +208,7 @@ impl NoiseGate {
     }
 }
 
-/// RMS-based AGC + soft-knee compressor + hard safety limiter.
+/// Tamed RMS-based AGC + soft-knee compressor + hard safety limiter.
 struct AgcCompressor {
     rms_env: f32,
     current_gain: f32,
@@ -159,15 +222,15 @@ impl AgcCompressor {
             rms_env: 0.0,
             current_gain: 1.0,
             attack_coeff: (-1.0 / (0.015 * sample_rate)).exp(),
-            release_coeff: (-1.0 / (0.250 * sample_rate)).exp(),
+            release_coeff: (-1.0 / (0.300 * sample_rate)).exp(),
         }
     }
 
     #[inline]
     fn process_block(&mut self, samples: &mut [f32]) {
-        const TARGET_RMS: f32 = 0.14; // ~ -17 dBFS speech target
-        const MIN_SPEECH_RMS: f32 = 0.008; // avoid boosting pure noise floor
-        const MAX_GAIN: f32 = 4.0; // +12 dB cap
+        const TARGET_RMS: f32 = 0.14;
+        const MIN_SPEECH_RMS: f32 = 0.015;
+        const MAX_GAIN: f32 = 2.0; // +6 dB cap so background noise isn't pumped
 
         for s in samples.iter_mut() {
             let sq = *s * *s;
@@ -185,17 +248,16 @@ impl AgcCompressor {
                 1.0
             };
 
-            self.current_gain = 0.999 * self.current_gain + 0.001 * desired_gain;
+            self.current_gain = 0.9992 * self.current_gain + 0.0008 * desired_gain;
             let mut y = *s * self.current_gain;
 
-            // Soft-knee saturation above 0.75 + hard safety clamp
             let abs_y = y.abs();
-            if abs_y > 0.75 {
-                let excess = abs_y - 0.75;
-                let compressed = 0.75 + excess / (1.0 + excess * 4.0);
+            if abs_y > 0.78 {
+                let excess = abs_y - 0.78;
+                let compressed = 0.78 + excess / (1.0 + excess * 4.5);
                 y = compressed.copysign(y);
             }
-            *s = y.clamp(-0.98, 0.98);
+            *s = y.clamp(-0.96, 0.96);
         }
     }
 }
@@ -312,7 +374,7 @@ impl Biquad {
 
 struct VoiceEq {
     sample_rate: f32,
-    active_preset: EqPreset,
+    last_gains: (f32, f32, f32),
     hpf: Biquad,
     low: Biquad,
     mid: Biquad,
@@ -320,35 +382,43 @@ struct VoiceEq {
 }
 
 impl VoiceEq {
-    fn new(sample_rate: f32, preset: EqPreset) -> Self {
+    fn new(sample_rate: f32, gains: (f32, f32, f32)) -> Self {
         let mut eq = Self {
             sample_rate,
-            active_preset: preset,
+            last_gains: gains,
             hpf: Biquad::high_pass(sample_rate, 80.0, 0.707),
             low: Biquad::identity(),
             mid: Biquad::identity(),
             high: Biquad::identity(),
         };
-        eq.apply_preset(preset);
+        eq.apply_gains(gains);
         eq
     }
 
-    fn apply_preset(&mut self, preset: EqPreset) {
-        self.active_preset = preset;
-        let (low_db, mid_db, high_db) = preset.gains_db();
-        self.low = Biquad::low_shelf(self.sample_rate, 180.0, low_db);
-        self.mid = Biquad::peaking(self.sample_rate, 1800.0, 1.0, mid_db);
-        self.high = Biquad::high_shelf(self.sample_rate, 5500.0, high_db);
+    fn apply_gains(&mut self, gains: (f32, f32, f32)) {
+        self.last_gains = gains;
+        self.low = Biquad::low_shelf(self.sample_rate, 180.0, gains.0);
+        self.mid = Biquad::peaking(self.sample_rate, 1800.0, 1.0, gains.1);
+        self.high = Biquad::high_shelf(self.sample_rate, 5500.0, gains.2);
     }
 
     #[inline]
-    fn process_block(&mut self, samples: &mut [f32], preset: EqPreset) {
-        if preset != self.active_preset {
-            self.apply_preset(preset);
+    fn process_hpf_only(&mut self, samples: &mut [f32]) {
+        for s in samples.iter_mut() {
+            *s = self.hpf.process_sample(*s);
+        }
+    }
+
+    #[inline]
+    fn process_bands(&mut self, samples: &mut [f32], gains: (f32, f32, f32)) {
+        if (gains.0 - self.last_gains.0).abs() > 0.05
+            || (gains.1 - self.last_gains.1).abs() > 0.05
+            || (gains.2 - self.last_gains.2).abs() > 0.05
+        {
+            self.apply_gains(gains);
         }
         for s in samples.iter_mut() {
-            let x = self.hpf.process_sample(*s);
-            let x = self.low.process_sample(x);
+            let x = self.low.process_sample(*s);
             let x = self.mid.process_sample(x);
             *s = self.high.process_sample(x).clamp(-1.0, 1.0);
         }
@@ -372,7 +442,7 @@ impl DspProcessor {
             gate: NoiseGate::new(sr),
             denoise: DenoiseState::new(),
             agc: AgcCompressor::new(sr),
-            eq: VoiceEq::new(sr, EqPreset::DiscordClean),
+            eq: VoiceEq::new(sr, EqPreset::DiscordClean.gains_db()),
             rnnoise_in: [0.0; FRAME_SAMPLES_10MS],
             rnnoise_out: [0.0; FRAME_SAMPLES_10MS],
         }
@@ -381,30 +451,56 @@ impl DspProcessor {
     /// Processes exactly one 480-sample (10 ms @ 48 kHz) block in-place with zero allocations.
     pub fn process_block_480(&mut self, block: &mut [f32; FRAME_SAMPLES_10MS], cfg: &DspConfig) {
         if cfg.bypass.load(Ordering::Relaxed) {
+            cfg.vad_active.store(false, Ordering::Relaxed);
             return;
         }
 
-        if cfg.gate_enabled.load(Ordering::Relaxed) {
-            self.gate.process_block(block, cfg.gate_threshold_db());
+        // 1. Input Gain
+        let in_gain = db_to_linear(cfg.input_gain_db());
+        if (in_gain - 1.0).abs() > 0.005 {
+            for s in block.iter_mut() {
+                *s = (*s * in_gain).clamp(-1.0, 1.0);
+            }
         }
 
-        if cfg.denoise_enabled.load(Ordering::Relaxed) {
+        // 2. 80 Hz High-Pass Filter (cleans sub-bass rumble before RNNoise/Gate)
+        self.eq.process_hpf_only(block);
+
+        // 3. AI Noise Cancellation (nnnoiseless) + Wet/Dry Mix
+        let vad_prob = if cfg.denoise_enabled.load(Ordering::Relaxed) {
             for (dst, &src) in self.rnnoise_in.iter_mut().zip(block.iter()) {
                 *dst = src * RNNOISE_SCALE;
             }
-            self.denoise
+            let vad = self
+                .denoise
                 .process_frame(&mut self.rnnoise_out, &self.rnnoise_in);
-            for (dst, &src) in block.iter_mut().zip(self.rnnoise_out.iter()) {
-                *dst = (src * INV_RNNOISE_SCALE).clamp(-1.0, 1.0);
+            let mix = cfg.denoise_mix();
+            let dry_mix = 1.0 - mix;
+            for (dst, &wet_raw) in block.iter_mut().zip(self.rnnoise_out.iter()) {
+                let wet = wet_raw * INV_RNNOISE_SCALE;
+                *dst = (wet * mix + *dst * dry_mix).clamp(-1.0, 1.0);
             }
+            cfg.vad_active.store(vad >= 0.40, Ordering::Relaxed);
+            Some(vad)
+        } else {
+            cfg.vad_active.store(false, Ordering::Relaxed);
+            None
+        };
+
+        // 4. VAD-assisted Noise Gate
+        if cfg.gate_enabled.load(Ordering::Relaxed) {
+            self.gate
+                .process_block(block, cfg.gate_threshold_db(), vad_prob);
         }
 
+        // 5. Tamed AGC & Limiter
         if cfg.agc_enabled.load(Ordering::Relaxed) {
             self.agc.process_block(block);
         }
 
+        // 6. 3-Band Voice Clarity EQ
         if cfg.eq_enabled.load(Ordering::Relaxed) {
-            self.eq.process_block(block, cfg.eq_preset());
+            self.eq.process_bands(block, cfg.eq_bands_db());
         }
     }
 }
@@ -431,6 +527,7 @@ mod tests {
         cfg.denoise_enabled.store(false, Ordering::Relaxed);
         cfg.agc_enabled.store(false, Ordering::Relaxed);
         cfg.eq_enabled.store(false, Ordering::Relaxed);
+        cfg.set_input_gain_db(0.0);
         cfg.set_gate_threshold_db(-30.0);
 
         let mut block = [0.0005_f32; FRAME_SAMPLES_10MS];
@@ -448,7 +545,6 @@ mod tests {
 
         let mut block = [0.0_f32; FRAME_SAMPLES_10MS];
         for (i, s) in block.iter_mut().enumerate() {
-            // Simulated 440 Hz vocal-level sine wave
             *s = 0.25 * (2.0 * PI * 440.0 * (i as f32) / 48_000.0).sin();
         }
         dsp.process_block_480(&mut block, &cfg);

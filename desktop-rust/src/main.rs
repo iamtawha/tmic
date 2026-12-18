@@ -108,6 +108,7 @@ fn main() {
     let (prod, cons) = HeapRb::<f32>::new(rb_capacity).split();
 
     let dsp_cfg = Arc::new(DspConfig::default());
+    dsp_cfg.monitor_enabled.store(cli.monitor, Ordering::Relaxed);
     dsp_cfg.bypass.store(cli.bypass_dsp, Ordering::Relaxed);
     dsp_cfg.gate_enabled.store(!cli.no_gate, Ordering::Relaxed);
     dsp_cfg.set_gate_threshold_db(cli.gate_db);
@@ -121,7 +122,6 @@ fn main() {
 
     let sink = match CpalVirtualMicSink::start(
         cli.device.as_deref(),
-        cli.monitor,
         cons,
         Arc::clone(&dsp_cfg),
         Arc::clone(&stats),
@@ -177,7 +177,6 @@ fn main() {
         }
     } else if let Err(e) = ui::run_ui(
         sink.device_name().to_string(),
-        cli.monitor,
         cli.minimized,
         dsp_cfg,
         stats,

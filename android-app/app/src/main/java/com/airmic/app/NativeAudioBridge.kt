@@ -12,6 +12,7 @@ class NativeAudioBridge(
     external fun nativeStart(): Boolean
     external fun nativeStop()
     external fun nativeSetMuted(muted: Boolean)
+    external fun nativeGetPeak(): Float
 
     @Suppress("unused") // Invoked from native C++ JNI thread
     fun onOpusFrame(frame: ByteArray) {

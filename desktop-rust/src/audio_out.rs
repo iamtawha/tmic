@@ -177,8 +177,10 @@ impl RealtimeAudioState {
             if self.dsp_cfg.muted.load(Ordering::Relaxed) {
                 self.block_480.fill(0.0);
             }
-            if let Some(mon) = self.monitor_prod.as_mut() {
-                let _ = mon.push_slice(&self.block_480);
+            if self.dsp_cfg.monitor_enabled.load(Ordering::Relaxed) {
+                if let Some(mon) = self.monitor_prod.as_mut() {
+                    let _ = mon.push_slice(&self.block_480);
+                }
             }
             self.block_pos = 0;
         }
@@ -192,14 +194,14 @@ impl RealtimeAudioState {
 impl CpalVirtualMicSink {
     pub fn start(
         preferred_device: Option<&str>,
-        monitor: bool,
         consumer: HeapCons<f32>,
         dsp_cfg: Arc<DspConfig>,
         stats: Arc<AudioStats>,
     ) -> Result<Self, String> {
         let (device, name) = find_output_device(preferred_device)?;
 
-        let (mon_prod, mon_cons) = if monitor {
+        let host = cpal::default_host();
+        let (mon_prod, mon_cons) = if host.default_output_device().is_some() {
             let (p, c) = HeapRb::<f32>::new((SAMPLE_RATE as usize) / 10).split();
             (Some(p), Some(c))
         } else {
@@ -249,22 +251,19 @@ impl CpalVirtualMicSink {
             .map_err(|e| format!("Failed to start output stream on '{name}': {e}"))?;
 
         let monitor_stream = if let Some(mut mon_cons) = mon_cons {
-            let host = cpal::default_host();
-            let mon_dev = host
-                .default_output_device()
-                .ok_or_else(|| "No default output device for --monitor".to_string())?;
-            let stream = build_output_stream(&mon_dev, move |out, channels| {
-                for frame in out.chunks_mut(channels) {
-                    let sample = mon_cons.try_pop().unwrap_or(0.0).clamp(-1.0, 1.0);
-                    for ch in frame.iter_mut() {
-                        *ch = sample;
+            host.default_output_device().and_then(|mon_dev| {
+                let stream = build_output_stream(&mon_dev, move |out, channels| {
+                    for frame in out.chunks_mut(channels) {
+                        let sample = mon_cons.try_pop().unwrap_or(0.0).clamp(-1.0, 1.0);
+                        for ch in frame.iter_mut() {
+                            *ch = sample;
+                        }
                     }
-                }
-            })?;
-            stream
-                .play()
-                .map_err(|e| format!("Failed to start monitor stream: {e}"))?;
-            Some(stream)
+                })
+                .ok()?;
+                stream.play().ok()?;
+                Some(stream)
+            })
         } else {
             None
         };
