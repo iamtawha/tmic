@@ -1,6 +1,7 @@
 package com.airmic.app
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -44,6 +45,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
@@ -58,6 +60,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 
+enum class VolumeMuteMode(val label: String) {
+    SINGLE_ANY("1× Vol +/-"),
+    DOUBLE_UP("2× Vol +"),
+    DOUBLE_DOWN("2× Vol -"),
+    DOUBLE_ANY("2× Vol +/-"),
+    OFF("Off"),
+}
+
 class MainActivity : ComponentActivity() {
 
     private var transportMode by mutableStateOf(TransportMode.BLUETOOTH)
@@ -65,6 +75,9 @@ class MainActivity : ComponentActivity() {
     private var streaming by mutableStateOf(MicForegroundService.isStreaming.get())
     private var muted by mutableStateOf(MicForegroundService.isMuted.get())
     private var pushToTalk by mutableStateOf(false)
+    private var volumeMuteMode by mutableStateOf(VolumeMuteMode.DOUBLE_ANY)
+    private var lastVolKeyCode = 0
+    private var lastVolKeyTimeMs = 0L
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -74,6 +87,11 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         requestRequiredPermissions()
+
+        val prefs = getSharedPreferences("airmic_prefs", Context.MODE_PRIVATE)
+        val savedMode = prefs.getString("vol_mute_mode", VolumeMuteMode.DOUBLE_ANY.name)
+        volumeMuteMode = runCatching { VolumeMuteMode.valueOf(savedMode!!) }
+            .getOrDefault(VolumeMuteMode.DOUBLE_ANY)
 
         setContent {
             MaterialTheme(
@@ -88,6 +106,7 @@ class MainActivity : ComponentActivity() {
                     streaming = streaming,
                     muted = muted,
                     pushToTalk = pushToTalk,
+                    volumeMuteMode = volumeMuteMode,
                     onSelectTransport = { transportMode = it },
                     onHostIpChange = { hostIp = it },
                     onToggleStream = { toggleStreaming() },
@@ -96,19 +115,45 @@ class MainActivity : ComponentActivity() {
                         pushToTalk = enabled
                         if (enabled) setMuteWithHaptic(true)
                     },
+                    onSelectVolumeMode = { mode ->
+                        volumeMuteMode = mode
+                        prefs.edit().putString("vol_mute_mode", mode.name).apply()
+                    },
                 )
             }
         }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (streaming && !pushToTalk &&
-            (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
-        ) {
+        val isVolUp = keyCode == KeyEvent.KEYCODE_VOLUME_UP
+        val isVolDown = keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+        if (!streaming || pushToTalk || (!isVolUp && !isVolDown)) {
+            return super.onKeyDown(keyCode, event)
+        }
+
+        val now = System.currentTimeMillis()
+        val isDouble = (keyCode == lastVolKeyCode) && (now - lastVolKeyTimeMs <= 380L)
+        lastVolKeyCode = keyCode
+        lastVolKeyTimeMs = now
+
+        val triggered = when (volumeMuteMode) {
+            VolumeMuteMode.OFF -> false
+            VolumeMuteMode.SINGLE_ANY -> true
+            VolumeMuteMode.DOUBLE_UP -> isVolUp && isDouble
+            VolumeMuteMode.DOUBLE_DOWN -> isVolDown && isDouble
+            VolumeMuteMode.DOUBLE_ANY -> isDouble
+        }
+
+        if (triggered) {
+            lastVolKeyTimeMs = 0L
             setMuteWithHaptic(!muted)
             return true
         }
-        return super.onKeyDown(keyCode, event)
+        return if (volumeMuteMode == VolumeMuteMode.OFF) {
+            super.onKeyDown(keyCode, event)
+        } else {
+            true // consume volume key so OS volume bar doesn't pop up during double-tap
+        }
     }
 
     private fun requestRequiredPermissions() {
@@ -169,13 +214,17 @@ private fun AirMicScreen(
     streaming: Boolean,
     muted: Boolean,
     pushToTalk: Boolean,
+    volumeMuteMode: VolumeMuteMode,
     onSelectTransport: (TransportMode) -> Unit,
     onHostIpChange: (String) -> Unit,
     onToggleStream: () -> Unit,
     onSetMuted: (Boolean) -> Unit,
     onTogglePtt: (Boolean) -> Unit,
+    onSelectVolumeMode: (VolumeMuteMode) -> Unit,
 ) {
     val view = LocalView.current
+    val currentMuted by rememberUpdatedState(muted)
+    val currentOnSetMuted by rememberUpdatedState(onSetMuted)
     var livePeak by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(streaming, muted) {
         while (streaming && !muted) {
@@ -348,23 +397,23 @@ private fun AirMicScreen(
                     .clip(CircleShape)
                     .background(circleColor)
                     .border(2.5.dp, ringColor, CircleShape)
-                    .pointerInput(streaming, pushToTalk, muted) {
+                    .pointerInput(streaming, pushToTalk) {
                         if (!streaming) return@pointerInput
                         if (pushToTalk) {
                             detectTapGestures(
                                 onPress = {
                                     view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                                    onSetMuted(false)
+                                    currentOnSetMuted(false)
                                     tryAwaitRelease()
                                     view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                                    onSetMuted(true)
+                                    currentOnSetMuted(true)
                                 }
                             )
                         } else {
                             detectTapGestures(
                                 onTap = {
                                     view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                                    onSetMuted(!muted)
+                                    currentOnSetMuted(!currentMuted)
                                 }
                             )
                         }
@@ -418,6 +467,46 @@ private fun AirMicScreen(
                     onCheckedChange = onTogglePtt,
                     colors = SwitchDefaults.colors(checkedTrackColor = emerald),
                 )
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            // Hardware Volume Key Mute Selector
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(cardBg)
+                    .border(1.dp, cardBorder, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                Text("Volume Key Mute", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    VolumeMuteMode.entries.forEach { mode ->
+                        val active = volumeMuteMode == mode
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (active) Color(0xFF1D4ED8) else Color(0xFF161B26))
+                                .clickable { onSelectVolumeMode(mode) }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = mode.label,
+                                color = if (active) Color.White else Color(0xFF94A3B8),
+                                fontSize = 10.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
             }
         }
 
