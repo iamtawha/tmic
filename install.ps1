@@ -5,6 +5,21 @@ $InstallDir = "$env:LOCALAPPDATA\AirMic"
 $RepoApi = "https://api.github.com/repos/iamtawha/tmic/releases/latest"
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 
+Write-Host "[AirMic] Checking VB-Audio Virtual Cable..." -ForegroundColor Cyan
+$HasVbCable = Get-CimInstance Win32_SoundDevice | Where-Object { $_.Name -like "*VB-Audio Virtual Cable*" }
+if (-not $HasVbCable) {
+    Write-Host "[AirMic] Installing VB-Audio Virtual Cable driver..." -ForegroundColor Yellow
+    $VbZip = "$env:TEMP\vbcable.zip"
+    $VbDir = "$env:TEMP\vbcable_setup"
+    Invoke-WebRequest -Uri "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip" -OutFile $VbZip
+    Expand-Archive -Path $VbZip -DestinationPath $VbDir -Force
+    $SetupExe = Join-Path $VbDir "VBCABLE_Setup_x64.exe"
+    if (Test-Path $SetupExe) {
+        Start-Process -FilePath $SetupExe -ArgumentList "-i","-h" -Verb RunAs -Wait
+    }
+    Remove-Item $VbZip,$VbDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 Write-Host "[AirMic] Checking latest GitHub release..." -ForegroundColor Cyan
 $ExeDest = "$InstallDir\airmic-desktop.exe"
 $Downloaded = $false
