@@ -12,8 +12,8 @@ android {
         applicationId = "com.airmic.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 5
+        versionName = "0.1.4"
 
         externalNativeBuild {
             cmake {
@@ -27,10 +27,26 @@ android {
         }
     }
 
+    signingConfigs {
+        create("releaseEnv") {
+            val ksFile = file("release.jks")
+            if (ksFile.exists()) {
+                storeFile = ksFile
+                storePassword = System.getenv("AIRMIC_KEYSTORE_PASS") ?: ""
+                keyAlias = System.getenv("AIRMIC_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("AIRMIC_KEY_PASS") ?: ""
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (file("release.jks").exists()) {
+                signingConfigs.getByName("releaseEnv")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

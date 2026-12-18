@@ -49,6 +49,7 @@ struct RemoteSnapshot {
     eq_high: f32,
     bt_addr: u64,
     output_device: String,
+    peer_name: String,
 }
 
 pub fn run_ui_client() -> Result<(), String> {
@@ -164,6 +165,11 @@ impl AirMicUiApp {
         self.snap.eq_high = parts[20].parse().unwrap_or(0.0);
         self.snap.bt_addr = parts[21].parse().unwrap_or(0);
         self.snap.output_device = parts[22].replace('_', " ");
+        self.snap.peer_name = parts
+            .get(23)
+            .filter(|&&s| s != "-")
+            .map(|s| s.replace('_', " "))
+            .unwrap_or_default();
         true
     }
 }
@@ -208,8 +214,13 @@ impl eframe::App for AirMicUiApp {
                             .corner_radius(CornerRadius::same(12))
                             .inner_margin(egui::Margin::symmetric(10, 4))
                             .show(ui, |ui| {
+                                let status_txt = if self.snap.connected && !self.snap.peer_name.is_empty() {
+                                    format!("● {} · {}", transport.label(), self.snap.peer_name)
+                                } else {
+                                    format!("● {}", transport.label())
+                                };
                                 ui.label(
-                                    RichText::new(format!("● {}", transport.label()))
+                                    RichText::new(status_txt)
                                         .size(11.0)
                                         .strong()
                                         .color(badge_color),

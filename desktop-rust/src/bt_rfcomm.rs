@@ -138,7 +138,7 @@ pub fn list_paired_bt_devices() -> Vec<BtDeviceInfo> {
 /// Runs the Bluetooth RFCOMM client loop, connecting to `target_addr` whenever non-zero.
 pub fn run_rfcomm_client(
     target_addr: Arc<AtomicU64>,
-    tx: SyncSender<(TransportKind, Packet)>,
+    tx: SyncSender<(TransportKind, String, Packet)>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let _wsa = WinsockGuard::init()?;
@@ -166,7 +166,7 @@ pub fn run_rfcomm_client(
 fn connect_and_stream(
     addr: u64,
     target_addr: &AtomicU64,
-    tx: &SyncSender<(TransportKind, Packet)>,
+    tx: &SyncSender<(TransportKind, String, Packet)>,
     shutdown: &AtomicBool,
     deframer: &mut StreamDeframer,
     recv_buf: &mut [u8],
@@ -206,6 +206,11 @@ fn connect_and_stream(
     }
 
     println!("[bt] Connected to phone {} via RFCOMM!", format_bt_addr(addr));
+    let peer_label = list_paired_bt_devices()
+        .into_iter()
+        .find(|d| d.addr == addr)
+        .map(|d| d.name)
+        .unwrap_or_else(|| format_bt_addr(addr));
     deframer.reset();
 
     while !shutdown.load(Ordering::Relaxed) && target_addr.load(Ordering::Relaxed) == addr {
@@ -224,7 +229,7 @@ fn connect_and_stream(
 
         deframer.push_bytes(&recv_buf[..n as usize]);
         while let Some(pkt) = deframer.next_packet() {
-            let _ = tx.try_send((TransportKind::BtRfcomm, pkt));
+            let _ = tx.try_send((TransportKind::BtRfcomm, peer_label.clone(), pkt));
         }
     }
 

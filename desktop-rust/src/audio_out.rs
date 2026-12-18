@@ -6,7 +6,7 @@
 //! - NO `.unwrap()`, `.expect()`, or `panic!()` in the audio callback.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig};
@@ -63,9 +63,25 @@ pub struct AudioStats {
     pub packets_rx: AtomicU64,
     /// Current ring buffer fill in milliseconds.
     pub jitter_ms: AtomicU32,
+    /// Connected peer display name (e.g. phone name or IP).
+    pub peer_name: Mutex<String>,
 }
 
 impl AudioStats {
+    pub fn set_peer_name(&self, name: &str) {
+        if let Ok(mut g) = self.peer_name.lock() {
+            g.clear();
+            g.push_str(name);
+        }
+    }
+
+    pub fn get_peer_name(&self) -> String {
+        self.peer_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
     pub fn store_peak(&self, peak: f32) {
         self.peak_bits.store(peak.to_bits(), Ordering::Relaxed);
     }

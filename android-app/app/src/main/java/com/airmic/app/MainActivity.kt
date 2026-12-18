@@ -335,13 +335,20 @@ private fun AirMicScreen(
     val currentMuted by rememberUpdatedState(muted)
     val currentOnSetMuted by rememberUpdatedState(onSetMuted)
     var livePeak by remember { mutableFloatStateOf(0f) }
+    var connectedPeer by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(streaming, muted) {
-        while (streaming && !muted) {
-            livePeak = java.lang.Float.intBitsToFloat(MicForegroundService.livePeakBits.get())
-                .coerceIn(0f, 1f)
-            delay(50)
+        while (streaming) {
+            connectedPeer = MicForegroundService.connectedPeerName.get()
+            livePeak = if (!muted) {
+                java.lang.Float.intBitsToFloat(MicForegroundService.livePeakBits.get())
+                    .coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            delay(80)
         }
         livePeak = 0f
+        connectedPeer = null
     }
 
     val cardBg = Color(0xFF0D1017)
@@ -401,7 +408,11 @@ private fun AirMicScreen(
                     )
                 }
 
-                val pillColor = if (streaming) emerald else Color(0xFF64748B)
+                val (pillText, pillColor) = when {
+                    !streaming -> "● STANDBY" to Color(0xFF64748B)
+                    connectedPeer != null -> "● $connectedPeer" to emerald
+                    else -> "● WAITING (${transportMode.name})" to Color(0xFFF59E0B)
+                }
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(20.dp))
@@ -410,7 +421,7 @@ private fun AirMicScreen(
                         .padding(horizontal = 12.dp, vertical = 6.dp),
                 ) {
                     Text(
-                        text = if (streaming) "● LIVE · ${transportMode.name}" else "● STANDBY",
+                        text = pillText,
                         color = pillColor,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,

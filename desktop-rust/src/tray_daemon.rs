@@ -227,8 +227,10 @@ fn handle_ipc_client(
                 let cmd = line.trim();
                 if cmd == "GET" {
                     let (low, mid, high) = dsp_cfg.eq_bands_db();
+                    let peer = stats.get_peer_name().replace(' ', "_");
+                    let peer_field = if peer.is_empty() { "-".to_string() } else { peer };
                     let resp = format!(
-                        "STAT {} {} {} {} {:.5} {} {} {} {} {} {:.2} {} {} {:.2} {} {} {} {:.2} {:.2} {:.2} {} {}\n",
+                        "STAT {} {} {} {} {:.5} {} {} {} {} {} {:.2} {} {} {:.2} {} {} {} {:.2} {:.2} {:.2} {} {} {}\n",
                         u8::from(stats.connected.load(Ordering::Relaxed)),
                         stats.active_transport.load(Ordering::Relaxed),
                         u8::from(dsp_cfg.muted.load(Ordering::Relaxed)),
@@ -251,6 +253,7 @@ fn handle_ipc_client(
                         high,
                         bt_target_addr.load(Ordering::Relaxed),
                         output_device.replace(' ', "_"),
+                        peer_field,
                     );
                     if writer.write_all(resp.as_bytes()).is_err() {
                         break;

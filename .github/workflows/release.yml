@@ -34,8 +34,17 @@ jobs:
           java-version: "17"
       - name: Install Android NDK & CMake
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-35" "ndk;27.0.12077973" "cmake;3.22.1"
+      - name: Decode Release Keystore (if configured)
+        if: ${{ secrets.AIRMIC_KEYSTORE_B64 != '' }}
+        env:
+          KS_B64: ${{ secrets.AIRMIC_KEYSTORE_B64 }}
+        run: echo "$KS_B64" | base64 -d > android-app/app/release.jks
       - name: Build Android Release APK
         working-directory: android-app
+        env:
+          AIRMIC_KEYSTORE_PASS: ${{ secrets.AIRMIC_KEYSTORE_PASS }}
+          AIRMIC_KEY_ALIAS: ${{ secrets.AIRMIC_KEY_ALIAS }}
+          AIRMIC_KEY_PASS: ${{ secrets.AIRMIC_KEY_PASS }}
         run: gradle assembleRelease --no-daemon
       - uses: actions/upload-artifact@v4
         with:

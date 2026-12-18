@@ -36,7 +36,7 @@ pub fn run_multi_transport(
     bt_target_addr: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let (tx, rx) = mpsc::sync_channel::<(TransportKind, Packet)>(128);
+    let (tx, rx) = mpsc::sync_channel::<(TransportKind, String, Packet)>(128);
 
     // 1. Bluetooth Classic RFCOMM Client (connects to selected paired Android phone)
     let bt_tx = tx.clone();
@@ -73,7 +73,7 @@ pub fn run_multi_transport(
 
     while !shutdown.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(250)) {
-            Ok((kind, pkt)) => {
+            Ok((kind, peer, pkt)) => {
                 let expired = active == TransportKind::None
                     || last_active_at.elapsed() > TRANSPORT_TIMEOUT;
                 let higher_or_equal = (kind as u8) <= (active as u8);
@@ -83,10 +83,11 @@ pub fn run_multi_transport(
                 }
 
                 if active != kind {
-                    println!("[transport] Switched active transport -> {}", kind.label());
+                    println!("[transport] Switched active transport -> {} ({peer})", kind.label());
                     active = kind;
                     last_seq = None;
                     stats.active_transport.store(kind as u8, Ordering::Relaxed);
+                    stats.set_peer_name(&peer);
                     stats.connected.store(true, Ordering::Relaxed);
                 }
                 last_active_at = Instant::now();
@@ -127,6 +128,7 @@ pub fn run_multi_transport(
                     active = TransportKind::None;
                     last_seq = None;
                     stats.active_transport.store(TransportKind::None as u8, Ordering::Relaxed);
+                    stats.set_peer_name("");
                     stats.connected.store(false, Ordering::Relaxed);
                 }
             }
@@ -137,7 +139,7 @@ pub fn run_multi_transport(
     Ok(())
 }
 
-fn run_udp_listener(tx: SyncSender<(TransportKind, Packet)>, shutdown: Arc<AtomicBool>) {
+fn run_udp_listener(tx: SyncSender<(TransportKind, String, Packet)>, shutdown: Arc<AtomicBool>) {
     let Ok(sock) = UdpSocket::bind(("0.0.0.0", DEFAULT_NET_PORT)) else {
         eprintln!("[udp] Failed to bind UDP :{DEFAULT_NET_PORT}");
         return;
@@ -147,15 +149,15 @@ fn run_udp_listener(tx: SyncSender<(TransportKind, Packet)>, shutdown: Arc<Atomi
 
     let mut buf = [0_u8; 2048];
     while !shutdown.load(Ordering::Relaxed) {
-        if let Ok((n, _)) = sock.recv_from(&mut buf) {
+        if let Ok((n, src)) = sock.recv_from(&mut buf) {
             if let Some(pkt) = parse_datagram_packet(&buf[..n]) {
-                let _ = tx.try_send((TransportKind::WifiUdp, pkt));
+                let _ = tx.try_send((TransportKind::WifiUdp, src.ip().to_string(), pkt));
             }
         }
     }
 }
 
-fn run_usb_tcp_listener(tx: SyncSender<(TransportKind, Packet)>, shutdown: Arc<AtomicBool>) {
+fn run_usb_tcp_listener(tx: SyncSender<(TransportKind, String, Packet)>, shutdown: Arc<AtomicBool>) {
     let Ok(listener) = TcpListener::bind(("127.0.0.1", DEFAULT_NET_PORT)) else {
         eprintln!("[usb] Failed to bind TCP 127.0.0.1:{DEFAULT_NET_PORT}");
         return;
@@ -178,7 +180,7 @@ fn run_usb_tcp_listener(tx: SyncSender<(TransportKind, Packet)>, shutdown: Arc<A
                         Ok(n) => {
                             deframer.push_bytes(&buf[..n]);
                             while let Some(pkt) = deframer.next_packet() {
-                                let _ = tx.try_send((TransportKind::UsbTcp, pkt));
+                                let _ = tx.try_send((TransportKind::UsbTcp, "USB Cable".to_string(), pkt));
                             }
                         }
                         Err(ref e)

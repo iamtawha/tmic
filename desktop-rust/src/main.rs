@@ -17,6 +17,9 @@ use std::time::Duration;
 use clap::{Parser, ValueEnum};
 use ringbuf::traits::Split;
 use ringbuf::HeapRb;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::System::Threading::CreateMutexW;
 
 use crate::audio_out::{list_output_devices, AudioSink, AudioStats, CpalVirtualMicSink};
 use crate::dsp::{DspConfig, EqPreset};
@@ -101,6 +104,14 @@ fn main() {
             eprintln!("[ui] {e}");
             std::process::exit(1);
         }
+        return;
+    }
+
+    // Single-instance guard so two daemons cannot run simultaneously
+    let mutex_name: Vec<u16> = "Local\\AirMicDaemonMutex\0".encode_utf16().collect();
+    let _single_instance = unsafe { CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr())) };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        eprintln!("[airmic] Another instance is already running.");
         return;
     }
 

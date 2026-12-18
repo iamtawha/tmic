@@ -50,6 +50,7 @@ class MicForegroundService : Service() {
         val isStreaming = AtomicBoolean(false)
         val isMuted = AtomicBoolean(false)
         val livePeakBits = AtomicInteger(0)
+        val connectedPeerName = AtomicReference<String?>(null)
     }
 
     private var bridge: NativeAudioBridge? = null
@@ -169,17 +170,20 @@ class MicForegroundService : Service() {
                             )
                             btServerRef.set(server)
                             val sock = server.accept()
-                            Log.i("AirMicService", "Windows PC connected via BT RFCOMM!")
+                            val peer = sock.remoteDevice?.name ?: sock.remoteDevice?.address ?: "Windows PC"
+                            Log.i("AirMicService", "Windows PC connected via BT RFCOMM: $peer")
                             runCatching { server.close() }
                             btServerRef.set(null)
                             btSocketRef.set(sock)
                             outStreamRef.set(sock.outputStream)
+                            connectedPeerName.set(peer)
                         }
                         TransportMode.USB_TCP -> {
                             val sock = Socket("127.0.0.1", AudioProtocol.DEFAULT_NET_PORT)
                             sock.tcpNoDelay = true
                             tcpSocketRef.set(sock)
                             outStreamRef.set(sock.getOutputStream())
+                            connectedPeerName.set("USB · Windows PC")
                         }
                         TransportMode.WIFI_UDP -> {
                             val resolved = if (!hostIp.isNullOrBlank()) {
@@ -191,6 +195,7 @@ class MicForegroundService : Service() {
                             val sock = DatagramSocket()
                             udpSocketRef.set(sock)
                             udpTargetRef.set(resolved)
+                            connectedPeerName.set("Wi-Fi · ${resolved.first.hostAddress}")
                         }
                     }
 
@@ -254,6 +259,7 @@ class MicForegroundService : Service() {
     }
 
     private fun closeTransportSockets() {
+        connectedPeerName.set(null)
         outStreamRef.set(null)
         udpTargetRef.set(null)
         runCatching { btServerRef.getAndSet(null)?.close() }
