@@ -1,9 +1,14 @@
 # AirMic Installer (Windows)
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $InstallDir = "$env:LOCALAPPDATA\AirMic"
 $RepoApi = "https://api.github.com/repos/iamtawha/tmic/releases/latest"
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+
+# Stop any running instance before replacing the binary
+Stop-Process -Name "airmic-desktop" -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 500
 
 Write-Host "[AirMic] Checking VB-Audio Virtual Cable..." -ForegroundColor Cyan
 $HasVbCable = Get-CimInstance Win32_SoundDevice | Where-Object { $_.Name -like "*VB-Audio Virtual Cable*" }
@@ -37,6 +42,9 @@ try {
 }
 
 if (-not $Downloaded) {
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        throw "Failed to download prebuilt release from GitHub, and Rust/Cargo is not installed to build from source."
+    }
     $SrcDir = "$InstallDir\src"
     if (Test-Path "$SrcDir\.git") {
         git -C $SrcDir pull --ff-only
