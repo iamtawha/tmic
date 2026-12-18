@@ -78,11 +78,19 @@ pub fn download_update_exe(url: &str) -> Result<String, String> {
 pub fn apply_update_and_restart(staged_exe: &str) -> Result<(), String> {
     let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let target = current_exe.to_string_lossy().to_string();
+    let s_escaped = staged_exe.replace('\'', "''");
+    let t_escaped = target.replace('\'', "''");
     let script = format!(
-        "Start-Sleep -Milliseconds 900; Stop-Process -Name airmic-desktop -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 400; Move-Item -LiteralPath '{}' -Destination '{}' -Force; Start-Process -FilePath '{}'",
-        staged_exe.replace('\'', "''"),
-        target.replace('\'', "''"),
-        target.replace('\'', "''")
+        "$t='{t_escaped}'; $s='{s_escaped}'; \
+         Start-Sleep -Milliseconds 600; \
+         Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -eq $t }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}; \
+         Stop-Process -Name 'airmic-desktop' -Force -ErrorAction SilentlyContinue; \
+         for ($i=0; $i -lt 15; $i++) {{ \
+           try {{ Move-Item -LiteralPath $s -Destination $t -Force -ErrorAction Stop; break }} \
+           catch {{ Start-Sleep -Milliseconds 400 }} \
+         }}; \
+         Start-Sleep -Milliseconds 300; \
+         Start-Process -FilePath $t"
     );
     Command::new("powershell")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
