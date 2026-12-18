@@ -14,6 +14,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-rust
       - name: Build Windows Release
         working-directory: desktop-rust
         env:
@@ -32,6 +35,12 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('android-app/**/*.kts') }}
       - name: Install Android NDK & CMake
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-35" "ndk;27.0.12077973" "cmake;3.22.1"
       - name: Decode Release Keystore (if configured)
@@ -39,7 +48,7 @@ jobs:
           KS_B64: ${{ secrets.AIRMIC_KEYSTORE_B64 }}
         run: |
           if [ -n "$KS_B64" ]; then
-            echo "$KS_B64" | base64 -d > android-app/app/release.jks
+            printf '%s' "$KS_B64" | tr -d '[:space:]' | base64 -d > android-app/app/release.jks
           fi
       - name: Build Android Release APK
         working-directory: android-app
