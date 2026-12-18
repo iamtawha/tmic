@@ -1,33 +1,26 @@
-//! Windows Bluetooth Classic RFCOMM/SPP server + Opus decoder (Thread 1).
+//! Windows Bluetooth Classic RFCOMM/SPP listener (feeds unified Transport Arbiter).
 
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use audiopus::coder::Decoder as OpusDecoder;
-use audiopus::packet::Packet as OpusPacket;
-use audiopus::{Channels, MutSignals, SampleRate};
-use ringbuf::traits::Producer;
-use ringbuf::HeapProd;
 use windows::core::{GUID, PWSTR};
-use windows::Win32::Devices::Bluetooth::{
-    AF_BTH, BTHPROTO_RFCOMM, NS_BTH, SOCKADDR_BTH,
-};
+use windows::Win32::Devices::Bluetooth::{AF_BTH, BTHPROTO_RFCOMM, NS_BTH, SOCKADDR_BTH};
 use windows::Win32::Networking::WinSock::{
     accept, bind, closesocket, getsockname, listen, recv, setsockopt, socket, WSACleanup,
-    WSAGetLastError, WSASetServiceW, WSAStartup, CSADDR_INFO, INVALID_SOCKET,
-    RNRSERVICE_DELETE, RNRSERVICE_REGISTER, SEND_RECV_FLAGS, SOCKET, SOCKET_ADDRESS,
-    SOCKET_ERROR, SOL_SOCKET, SO_RCVTIMEO, WINSOCK_SOCKET_TYPE, WSADATA, WSAQUERYSETW,
+    WSAGetLastError, WSASetServiceW, WSAStartup, CSADDR_INFO, RNRSERVICE_DELETE,
+    RNRSERVICE_REGISTER, SEND_RECV_FLAGS, SOCKET, SOCKET_ADDRESS, SOCKET_ERROR, SOL_SOCKET,
+    SO_RCVTIMEO, WINSOCK_SOCKET_TYPE, WSADATA, WSAQUERYSETW,
 };
 
-use crate::audio_out::AudioStats;
-use crate::protocol::{FRAME_SAMPLES_20MS, RFCOMM_SERVICE_UUID_STR, StreamDeframer};
+use crate::audio_out::TransportKind;
+use crate::protocol::{Packet, RFCOMM_SERVICE_UUID_STR, StreamDeframer};
 
 const BT_PORT_ANY: u32 = 0xFFFF_FFFF;
 
-/// RAII guard for `WSAStartup` / `WSACleanup`.
 struct WinsockGuard;
 
 impl WinsockGuard {
@@ -49,12 +42,11 @@ impl Drop for WinsockGuard {
     }
 }
 
-/// RAII guard for a Winsock `SOCKET`.
 struct SocketGuard(SOCKET);
 
 impl Drop for SocketGuard {
     fn drop(&mut self) {
-        if self.0 != INVALID_SOCKET {
+        if self.0 != windows::Win32::Networking::WinSock::INVALID_SOCKET {
             unsafe {
                 closesocket(self.0);
             }
@@ -63,7 +55,6 @@ impl Drop for SocketGuard {
 }
 
 fn service_guid() -> GUID {
-    // 7A9C3E10-4B2D-4F8A-9C1E-2D3F4A5B6C7D
     let _ = RFCOMM_SERVICE_UUID_STR;
     GUID::from_values(
         0x7A9C_3E10,
@@ -73,35 +64,19 @@ fn service_guid() -> GUID {
     )
 }
 
-/// Runs the Bluetooth RFCOMM server loop until `shutdown` is set.
-pub fn run_rfcomm_server(
-    mut prod: HeapProd<f32>,
-    stats: Arc<AudioStats>,
+/// Runs the Bluetooth RFCOMM listener loop, forwarding deframed packets to `tx`.
+pub fn run_rfcomm_listener(
+    tx: SyncSender<(TransportKind, Packet)>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let _wsa = WinsockGuard::init()?;
-
-    let mut decoder = OpusDecoder::new(SampleRate::Hz48000, Channels::Mono)
-        .map_err(|e| format!("Failed to create Opus decoder: {e:?}"))?;
-
     let mut backoff_ms = 250_u64;
     let mut deframer = StreamDeframer::new();
-    let mut pcm_scratch = vec![0.0_f32; FRAME_SAMPLES_20MS];
     let mut recv_buf = [0_u8; 4096];
 
     while !shutdown.load(Ordering::Relaxed) {
-        match accept_and_stream(
-            &mut prod,
-            &stats,
-            &shutdown,
-            &mut decoder,
-            &mut deframer,
-            &mut pcm_scratch,
-            &mut recv_buf,
-        ) {
-            Ok(()) => {
-                backoff_ms = 250;
-            }
+        match accept_and_forward(&tx, &shutdown, &mut deframer, &mut recv_buf) {
+            Ok(()) => backoff_ms = 250,
             Err(err) => {
                 eprintln!("[bt] {err}");
                 if !shutdown.load(Ordering::Relaxed) {
@@ -111,18 +86,13 @@ pub fn run_rfcomm_server(
             }
         }
     }
-
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn accept_and_stream(
-    prod: &mut HeapProd<f32>,
-    stats: &Arc<AudioStats>,
+fn accept_and_forward(
+    tx: &SyncSender<(TransportKind, Packet)>,
     shutdown: &Arc<AtomicBool>,
-    decoder: &mut OpusDecoder,
     deframer: &mut StreamDeframer,
-    pcm_scratch: &mut [f32],
     recv_buf: &mut [u8],
 ) -> Result<(), String> {
     let raw_listen = unsafe {
@@ -131,7 +101,6 @@ fn accept_and_stream(
     .map_err(|e| format!("socket(AF_BTH) failed: {e}"))?;
     let listen_sock = SocketGuard(raw_listen);
 
-    // 1-second accept/recv timeout so shutdown flag is checked regularly
     let timeout_ms: i32 = 1000;
     let timeout_bytes = timeout_ms.to_ne_bytes();
     unsafe {
@@ -164,13 +133,7 @@ fn accept_and_stream(
 
     let mut local_addr = SOCKADDR_BTH::default();
     let mut addr_len = size_of::<SOCKADDR_BTH>() as i32;
-    let rc = unsafe {
-        getsockname(
-            listen_sock.0,
-            (&raw mut local_addr).cast(),
-            &mut addr_len,
-        )
-    };
+    let rc = unsafe { getsockname(listen_sock.0, (&raw mut local_addr).cast(), &mut addr_len) };
     if rc == SOCKET_ERROR {
         let err = unsafe { WSAGetLastError().0 };
         return Err(format!("getsockname failed: WSA error {err}"));
@@ -183,11 +146,8 @@ fn accept_and_stream(
 
     let _sdp = register_sdp_service(&mut local_addr)?;
     let port = local_addr.port;
-    println!(
-        "[bt] RFCOMM listening on channel {port} (UUID: {RFCOMM_SERVICE_UUID_STR})"
-    );
+    println!("[bt] RFCOMM listening on channel {port} (UUID: {RFCOMM_SERVICE_UUID_STR})");
 
-    // Wait for Android client connection
     let client_sock = loop {
         if shutdown.load(Ordering::Relaxed) {
             return Ok(());
@@ -196,7 +156,6 @@ fn accept_and_stream(
             Ok(client) => break SocketGuard(client),
             Err(_) => {
                 let err = unsafe { WSAGetLastError().0 };
-                // WSAETIMEDOUT = 10060
                 if err != 10060 {
                     return Err(format!("accept failed: WSA error {err}"));
                 }
@@ -214,14 +173,12 @@ fn accept_and_stream(
     }
 
     println!("[bt] Android client connected.");
-    stats.connected.store(true, Ordering::Relaxed);
     deframer.reset();
 
     while !shutdown.load(Ordering::Relaxed) {
         let n = unsafe { recv(client_sock.0, recv_buf, SEND_RECV_FLAGS(0)) };
         if n == 0 {
             println!("[bt] Client disconnected.");
-            stats.connected.store(false, Ordering::Relaxed);
             return Ok(());
         }
         if n < 0 {
@@ -229,35 +186,12 @@ fn accept_and_stream(
             if err == 10060 {
                 continue;
             }
-            stats.connected.store(false, Ordering::Relaxed);
             return Err(format!("recv failed: WSA error {err}"));
         }
 
         deframer.push_bytes(&recv_buf[..n as usize]);
         while let Some(pkt) = deframer.next_packet() {
-            stats.packets_rx.fetch_add(1, Ordering::Relaxed);
-            if pkt.payload.is_empty() {
-                continue;
-            }
-
-            let opus_pkt = match OpusPacket::try_from(pkt.payload.as_slice()) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("[opus] invalid packet seq {}: {e:?}", pkt.seq);
-                    continue;
-                }
-            };
-            let out_signals = MutSignals::try_from(&mut *pcm_scratch)
-                .map_err(|e| format!("Invalid PCM scratch buffer: {e:?}"))?;
-            match decoder.decode_float(Some(opus_pkt), out_signals, false) {
-                Ok(decoded_samples) => {
-                    let samples = &pcm_scratch[..decoded_samples];
-                    let _ = prod.push_slice(samples);
-                }
-                Err(e) => {
-                    eprintln!("[opus] decode error on seq {}: {e:?}", pkt.seq);
-                }
-            }
+            let _ = tx.try_send((TransportKind::BtRfcomm, pkt));
         }
     }
 
@@ -313,7 +247,7 @@ fn set_sdp_service(
             iSockaddrLength: size_of::<SOCKADDR_BTH>() as i32,
         },
         RemoteAddr: SOCKET_ADDRESS::default(),
-        iSocketType: 1, // SOCK_STREAM
+        iSocketType: 1,
         iProtocol: BTHPROTO_RFCOMM as i32,
     };
 

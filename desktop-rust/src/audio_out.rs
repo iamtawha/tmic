@@ -5,7 +5,7 @@
 //! - NO Mutex/RwLock/blocking calls in the audio callback.
 //! - NO `.unwrap()`, `.expect()`, or `panic!()` in the audio callback.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -19,11 +19,42 @@ use crate::protocol::{FRAME_SAMPLES_10MS, SAMPLE_RATE};
 /// Minimum jitter buffer fill before releasing audio after startup or underrun (20 ms).
 const JITTER_PRIME_SAMPLES: usize = FRAME_SAMPLES_10MS * 2;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TransportKind {
+    None = 0,
+    UsbTcp = 1,
+    WifiUdp = 2,
+    BtRfcomm = 3,
+}
+
+impl TransportKind {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::UsbTcp,
+            2 => Self::WifiUdp,
+            3 => Self::BtRfcomm,
+            _ => Self::None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "LISTENING...",
+            Self::UsbTcp => "USB (ADB)",
+            Self::WifiUdp => "WI-FI (UDP)",
+            Self::BtRfcomm => "BT RFCOMM",
+        }
+    }
+}
+
 /// Lock-free telemetry shared between Thread 2 (Audio) and Thread 1/3 (CLI/UI).
 #[derive(Debug, Default)]
 pub struct AudioStats {
-    /// Whether an Android client is currently connected via RFCOMM.
+    /// Whether an Android client is currently connected.
     pub connected: AtomicBool,
+    /// Currently active transport (`TransportKind as u8`).
+    pub active_transport: AtomicU8,
     /// Peak amplitude in `[0.0, 1.0]` stored as `f32::to_bits()`.
     pub peak_bits: AtomicU32,
     /// Total output frames where the ring buffer underrun.

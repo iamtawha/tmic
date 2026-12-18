@@ -26,6 +26,12 @@ pub const FRAME_SAMPLES_20MS: usize = 960;
 /// Custom 128-bit Bluetooth RFCOMM Service UUID (`7A9C3E10-4B2D-4F8A-9C1E-2D3F4A5B6C7D`).
 pub const RFCOMM_SERVICE_UUID_STR: &str = "7A9C3E10-4B2D-4F8A-9C1E-2D3F4A5B6C7D";
 
+/// Default UDP (Wi-Fi) and TCP (USB ADB) port.
+pub const DEFAULT_NET_PORT: u16 = 48_110;
+
+/// mDNS service type for zero-config Wi-Fi LAN discovery.
+pub const MDNS_SERVICE_TYPE: &str = "_airmic._udp.local.";
+
 /// Decoded packet view from the stream deframer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packet {
@@ -106,6 +112,22 @@ impl Default for StreamDeframer {
     }
 }
 
+/// Parses a single datagram packet (used by UDP Wi-Fi transport).
+pub fn parse_datagram_packet(data: &[u8]) -> Option<Packet> {
+    if data.len() < HEADER_LEN || data[0] != MAGIC[0] || data[1] != MAGIC[1] {
+        return None;
+    }
+    let seq = u16::from_be_bytes([data[2], data[3]]);
+    let payload_len = u16::from_be_bytes([data[4], data[5]]) as usize;
+    if payload_len > MAX_OPUS_PAYLOAD || data.len() < HEADER_LEN + payload_len {
+        return None;
+    }
+    Some(Packet {
+        seq,
+        payload: data[HEADER_LEN..HEADER_LEN + payload_len].to_vec(),
+    })
+}
+
 /// Encodes a packet into wire format (used in tests and control frames).
 #[allow(dead_code)]
 pub fn encode_packet(seq: u16, payload: &[u8]) -> Vec<u8> {
@@ -179,5 +201,18 @@ mod tests {
                 payload: vec![]
             })
         );
+    }
+
+    #[test]
+    fn parses_udp_datagram_packet() {
+        let raw = encode_packet(7, &[1, 2, 3, 4]);
+        assert_eq!(
+            parse_datagram_packet(&raw),
+            Some(Packet {
+                seq: 7,
+                payload: vec![1, 2, 3, 4]
+            })
+        );
+        assert!(parse_datagram_packet(&[0x00, 0x01]).is_none());
     }
 }

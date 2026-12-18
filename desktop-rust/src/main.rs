@@ -2,6 +2,7 @@ mod audio_out;
 mod bt_rfcomm;
 mod dsp;
 mod protocol;
+mod transport;
 mod ui;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -143,8 +144,8 @@ fn main() {
     let bt_stats = Arc::clone(&stats);
     let bt_shutdown = Arc::clone(&shutdown);
     let bt_handle = thread::spawn(move || {
-        if let Err(e) = bt_rfcomm::run_rfcomm_server(prod, bt_stats, bt_shutdown) {
-            eprintln!("[bt] Fatal error: {e}");
+        if let Err(e) = transport::run_multi_transport(prod, bt_stats, bt_shutdown) {
+            eprintln!("[transport] Fatal error: {e}");
         }
     });
 

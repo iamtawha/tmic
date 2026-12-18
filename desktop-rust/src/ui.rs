@@ -10,8 +10,10 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::audio_out::AudioStats;
+use crate::audio_out::{AudioStats, TransportKind};
 use crate::dsp::{DspConfig, EqPreset};
+use crate::protocol::DEFAULT_NET_PORT;
+use qrcode::{Color as QrColor, QrCode};
 
 pub fn run_ui(
     output_device: String,
@@ -166,6 +168,7 @@ impl eframe::App for AirMicApp {
         }
 
         let connected = self.stats.connected.load(Ordering::Relaxed);
+        let transport = TransportKind::from_u8(self.stats.active_transport.load(Ordering::Relaxed));
         let muted = self.dsp_cfg.muted.load(Ordering::Relaxed);
         let peak = if muted { 0.0 } else { self.stats.load_peak() };
         let jitter_ms = self.stats.jitter_ms.load(Ordering::Relaxed);
@@ -176,12 +179,12 @@ impl eframe::App for AirMicApp {
             ui.horizontal(|ui| {
                 ui.heading(egui::RichText::new("AirMic").strong().color(egui::Color32::WHITE));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (label, color) = if connected {
-                        ("CONNECTED (BT RFCOMM)", egui::Color32::from_rgb(16, 185, 129))
+                    let color = if connected {
+                        egui::Color32::from_rgb(16, 185, 129)
                     } else {
-                        ("LISTENING...", egui::Color32::from_rgb(245, 158, 11))
+                        egui::Color32::from_rgb(245, 158, 11)
                     };
-                    ui.label(egui::RichText::new(label).small().strong().color(color));
+                    ui.label(egui::RichText::new(transport.label()).small().strong().color(color));
                 });
             });
 
@@ -303,6 +306,24 @@ impl eframe::App for AirMicApp {
                 });
             });
 
+            ui.add_space(6.0);
+            ui.collapsing("Wi-Fi QR / USB ADB Info", |ui| {
+                if let Ok(ip) = local_ip_address::local_ip() {
+                    let uri = format!("airmic://udp?ip={ip}&port={DEFAULT_NET_PORT}");
+                    ui.label(egui::RichText::new(&uri).small().color(egui::Color32::LIGHT_GRAY));
+                    if let Ok(code) = QrCode::new(uri.as_bytes()) {
+                        draw_qr_code(ui, &code);
+                    }
+                } else {
+                    ui.label(egui::RichText::new("LAN IP unavailable").small());
+                }
+                ui.label(
+                    egui::RichText::new(format!("USB: adb reverse tcp:{DEFAULT_NET_PORT} tcp:{DEFAULT_NET_PORT}"))
+                        .small()
+                        .color(egui::Color32::GRAY),
+                );
+            });
+
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                 ui.label(
                     egui::RichText::new("Closing window minimizes to System Tray.")
@@ -342,4 +363,22 @@ fn build_tray_icon() -> Icon {
     Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).unwrap_or_else(|_| {
         Icon::from_rgba(vec![255; 4], 1, 1).expect("1x1 fallback icon")
     })
+}
+
+fn draw_qr_code(ui: &mut egui::Ui, code: &QrCode) {
+    let w = code.width();
+    let module_px = 3.0_f32;
+    let total = (w as f32) * module_px;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(total, total), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 2.0, egui::Color32::WHITE);
+    for y in 0..w {
+        for x in 0..w {
+            if code[(x, y)] == QrColor::Dark {
+                let min = rect.min + egui::vec2(x as f32 * module_px, y as f32 * module_px);
+                let cell = egui::Rect::from_min_size(min, egui::vec2(module_px, module_px));
+                painter.rect_filled(cell, 0.0, egui::Color32::BLACK);
+            }
+        }
+    }
 }

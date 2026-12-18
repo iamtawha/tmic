@@ -12,6 +12,8 @@ object AudioProtocol {
     const val MAGIC_1: Byte = 0x4D.toByte()
     const val HEADER_LEN = 6
     const val MAX_OPUS_PAYLOAD = 1024
+    const val DEFAULT_NET_PORT = 48110
+    const val MDNS_SERVICE_TYPE = "_airmic._udp."
 
     fun framePacket(seq: Int, opusPayload: ByteArray): ByteArray {
         val len = opusPayload.size.coerceAtMost(MAX_OPUS_PAYLOAD)

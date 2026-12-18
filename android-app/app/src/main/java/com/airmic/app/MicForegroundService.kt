@@ -9,12 +9,27 @@ import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.Socket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
+enum class TransportMode {
+    BLUETOOTH,
+    WIFI_UDP,
+    USB_TCP,
+}
 
 class MicForegroundService : Service() {
 
@@ -22,7 +37,9 @@ class MicForegroundService : Service() {
         const val ACTION_START = "com.airmic.app.START"
         const val ACTION_STOP = "com.airmic.app.STOP"
         const val ACTION_SET_MUTE = "com.airmic.app.SET_MUTE"
+        const val EXTRA_TRANSPORT_MODE = "transport_mode"
         const val EXTRA_DEVICE_ADDRESS = "device_address"
+        const val EXTRA_HOST_IP = "host_ip"
         const val EXTRA_MUTED = "muted"
 
         private const val CHANNEL_ID = "airmic_stream_channel"
@@ -33,8 +50,12 @@ class MicForegroundService : Service() {
     }
 
     private var bridge: NativeAudioBridge? = null
-    private var btSocket: BluetoothSocket? = null
-    private var outStream: OutputStream? = null
+    private val btSocketRef = AtomicReference<BluetoothSocket?>(null)
+    private val tcpSocketRef = AtomicReference<Socket?>(null)
+    private val udpSocketRef = AtomicReference<DatagramSocket?>(null)
+    private val outStreamRef = AtomicReference<OutputStream?>(null)
+    private val udpTargetRef = AtomicReference<Pair<InetAddress, Int>?>(null)
+
     private val seqCounter = AtomicInteger(0)
     private var workerThread: Thread? = null
 
@@ -54,15 +75,18 @@ class MicForegroundService : Service() {
                 return START_STICKY
             }
             ACTION_START -> {
-                val address = intent.getStringExtra(EXTRA_DEVICE_ADDRESS) ?: return START_NOT_STICKY
-                startForegroundWithNotification()
-                startStreaming(address)
+                val modeName = intent.getStringExtra(EXTRA_TRANSPORT_MODE) ?: TransportMode.BLUETOOTH.name
+                val mode = runCatching { TransportMode.valueOf(modeName) }.getOrDefault(TransportMode.BLUETOOTH)
+                val address = intent.getStringExtra(EXTRA_DEVICE_ADDRESS)
+                val hostIp = intent.getStringExtra(EXTRA_HOST_IP)
+                startForegroundWithNotification(mode)
+                startStreaming(mode, address, hostIp)
             }
         }
         return START_STICKY
     }
 
-    private fun startForegroundWithNotification() {
+    private fun startForegroundWithNotification(mode: TransportMode) {
         val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
@@ -74,8 +98,8 @@ class MicForegroundService : Service() {
         }
 
         val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("AirMic Active")
-            .setContentText("Streaming 48 kHz Opus over Bluetooth RFCOMM")
+            .setContentTitle("AirMic Active (${mode.name})")
+            .setContentText("Streaming 48 kHz Opus")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .build()
@@ -92,59 +116,143 @@ class MicForegroundService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun startStreaming(deviceAddress: String) {
+    private fun startStreaming(mode: TransportMode, deviceAddress: String?, hostIp: String?) {
         stopStreaming()
         isStreaming.set(true)
 
-        workerThread = Thread {
+        val nativeBridge = NativeAudioBridge { opusFrame ->
+            if (!isStreaming.get()) return@NativeAudioBridge
+            val seq = seqCounter.getAndIncrement() and 0xFFFF
+            val packet = AudioProtocol.framePacket(seq, opusFrame)
+
+            val udpTarget = udpTargetRef.get()
+            val udpSock = udpSocketRef.get()
+            if (udpTarget != null && udpSock != null) {
+                try {
+                    udpSock.send(DatagramPacket(packet, packet.size, udpTarget.first, udpTarget.second))
+                } catch (_: Exception) {}
+                return@NativeAudioBridge
+            }
+
+            val stream = outStreamRef.get() ?: return@NativeAudioBridge
             try {
-                val btMgr = getSystemService(BluetoothManager::class.java)
-                val device = btMgr?.adapter?.getRemoteDevice(deviceAddress)
-                    ?: throw IllegalStateException("Bluetooth adapter/device unavailable")
-
-                val socket = device.createRfcommSocketToServiceRecord(AudioProtocol.RFCOMM_UUID)
-                socket.connect()
-                btSocket = socket
-                outStream = socket.outputStream
-
-                val nativeBridge = NativeAudioBridge { opusFrame ->
-                    val stream = outStream ?: return@NativeAudioBridge
-                    val seq = seqCounter.getAndIncrement() and 0xFFFF
-                    val packet = AudioProtocol.framePacket(seq, opusFrame)
-                    try {
-                        stream.write(packet)
-                    } catch (_: Exception) {
-                        stopStreaming()
-                        stopSelf()
-                    }
-                }
-                bridge = nativeBridge
-                if (!nativeBridge.nativeStart()) {
-                    throw IllegalStateException("Failed to start Oboe + libopus engine")
-                }
-                nativeBridge.nativeSetMuted(isMuted.get())
+                stream.write(packet)
             } catch (_: Exception) {
-                stopStreaming()
-                stopSelf()
+                closeTransportSockets()
+            }
+        }
+        bridge = nativeBridge
+        if (!nativeBridge.nativeStart()) {
+            stopStreaming()
+            stopSelf()
+            return
+        }
+        nativeBridge.nativeSetMuted(isMuted.get())
+
+        workerThread = Thread {
+            var backoffMs = 500L
+            while (isStreaming.get()) {
+                try {
+                    when (mode) {
+                        TransportMode.BLUETOOTH -> {
+                            val addr = deviceAddress ?: break
+                            val btMgr = getSystemService(BluetoothManager::class.java)
+                            val device = btMgr?.adapter?.getRemoteDevice(addr) ?: break
+                            val sock = device.createRfcommSocketToServiceRecord(AudioProtocol.RFCOMM_UUID)
+                            sock.connect()
+                            btSocketRef.set(sock)
+                            outStreamRef.set(sock.outputStream)
+                        }
+                        TransportMode.USB_TCP -> {
+                            val sock = Socket("127.0.0.1", AudioProtocol.DEFAULT_NET_PORT)
+                            sock.tcpNoDelay = true
+                            tcpSocketRef.set(sock)
+                            outStreamRef.set(sock.getOutputStream())
+                        }
+                        TransportMode.WIFI_UDP -> {
+                            val resolved = if (!hostIp.isNullOrBlank()) {
+                                InetAddress.getByName(hostIp.trim()) to AudioProtocol.DEFAULT_NET_PORT
+                            } else {
+                                discoverViaMdns()
+                            } ?: throw IllegalStateException("AirMic PC not found on LAN")
+
+                            val sock = DatagramSocket()
+                            udpSocketRef.set(sock)
+                            udpTargetRef.set(resolved)
+                        }
+                    }
+
+                    backoffMs = 500L
+                    while (isStreaming.get() && (outStreamRef.get() != null || udpSocketRef.get() != null)) {
+                        Thread.sleep(500)
+                    }
+                } catch (_: InterruptedException) {
+                    break
+                } catch (_: Exception) {
+                    closeTransportSockets()
+                    if (!isStreaming.get()) break
+                    try {
+                        Thread.sleep(backoffMs)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    backoffMs = (backoffMs * 2).coerceAtMost(2000L)
+                }
             }
         }.apply {
-            name = "AirMic-BT-Connect"
+            name = "AirMic-Transport"
             start()
         }
+    }
+
+    private fun discoverViaMdns(): Pair<InetAddress, Int>? {
+        val nsd = getSystemService(NsdManager::class.java) ?: return null
+        val latch = CountDownLatch(1)
+        var result: Pair<InetAddress, Int>? = null
+
+        val discoveryListener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) {}
+            override fun onDiscoveryStopped(serviceType: String) {}
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                latch.countDown()
+            }
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
+            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                @Suppress("DEPRECATION")
+                nsd.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+                    override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {}
+                    override fun onServiceResolved(info: NsdServiceInfo) {
+                        @Suppress("DEPRECATION")
+                        val host = info.host
+                        if (host != null) {
+                            result = host to info.port
+                            latch.countDown()
+                        }
+                    }
+                })
+            }
+        }
+
+        nsd.discoverServices(AudioProtocol.MDNS_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
+        latch.await(4, TimeUnit.SECONDS)
+        runCatching { nsd.stopServiceDiscovery(discoveryListener) }
+        return result
+    }
+
+    private fun closeTransportSockets() {
+        outStreamRef.set(null)
+        udpTargetRef.set(null)
+        runCatching { btSocketRef.getAndSet(null)?.close() }
+        runCatching { tcpSocketRef.getAndSet(null)?.close() }
+        runCatching { udpSocketRef.getAndSet(null)?.close() }
     }
 
     private fun stopStreaming() {
         isStreaming.set(false)
         bridge?.nativeStop()
         bridge = null
-        try {
-            outStream?.close()
-        } catch (_: Exception) {}
-        outStream = null
-        try {
-            btSocket?.close()
-        } catch (_: Exception) {}
-        btSocket = null
+        closeTransportSockets()
         workerThread?.interrupt()
         workerThread = null
     }

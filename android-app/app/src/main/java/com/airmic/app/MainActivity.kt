@@ -34,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
@@ -55,6 +56,8 @@ class MainActivity : ComponentActivity() {
 
     private var pairedDevices by mutableStateOf<List<BluetoothDevice>>(emptyList())
     private var selectedDevice by mutableStateOf<BluetoothDevice?>(null)
+    private var transportMode by mutableStateOf(TransportMode.BLUETOOTH)
+    private var hostIp by mutableStateOf("")
     private var streaming by mutableStateOf(MicForegroundService.isStreaming.get())
     private var muted by mutableStateOf(MicForegroundService.isMuted.get())
     private var pushToTalk by mutableStateOf(false)
@@ -80,10 +83,14 @@ class MainActivity : ComponentActivity() {
                 AirMicScreen(
                     devices = pairedDevices,
                     selected = selectedDevice,
+                    transportMode = transportMode,
+                    hostIp = hostIp,
                     streaming = streaming,
                     muted = muted,
                     pushToTalk = pushToTalk,
                     onSelect = { selectedDevice = it },
+                    onSelectTransport = { transportMode = it },
+                    onHostIpChange = { hostIp = it },
                     onToggleStream = { toggleStreaming() },
                     onSetMuted = { targetMuted -> setMuteWithHaptic(targetMuted) },
                     onTogglePtt = { enabled ->
@@ -146,10 +153,12 @@ class MainActivity : ComponentActivity() {
             })
             streaming = false
         } else {
-            val addr = selectedDevice?.address ?: return
+            if (transportMode == TransportMode.BLUETOOTH && selectedDevice == null) return
             val intent = Intent(this, MicForegroundService::class.java).apply {
                 action = MicForegroundService.ACTION_START
-                putExtra(MicForegroundService.EXTRA_DEVICE_ADDRESS, addr)
+                putExtra(MicForegroundService.EXTRA_TRANSPORT_MODE, transportMode.name)
+                putExtra(MicForegroundService.EXTRA_DEVICE_ADDRESS, selectedDevice?.address)
+                putExtra(MicForegroundService.EXTRA_HOST_IP, hostIp)
             }
             ContextCompat.startForegroundService(this, intent)
             streaming = true
@@ -176,10 +185,14 @@ class MainActivity : ComponentActivity() {
 private fun AirMicScreen(
     devices: List<BluetoothDevice>,
     selected: BluetoothDevice?,
+    transportMode: TransportMode,
+    hostIp: String,
     streaming: Boolean,
     muted: Boolean,
     pushToTalk: Boolean,
     onSelect: (BluetoothDevice) -> Unit,
+    onSelectTransport: (TransportMode) -> Unit,
+    onHostIpChange: (String) -> Unit,
     onToggleStream: () -> Unit,
     onSetMuted: (Boolean) -> Unit,
     onTogglePtt: (Boolean) -> Unit,
@@ -211,30 +224,71 @@ private fun AirMicScreen(
                 )
             }
 
-            Spacer(Modifier.height(14.dp))
-            Text("Paired Windows PC", color = Color(0xFF9CA3AF))
-            Spacer(Modifier.height(8.dp))
-
-            LazyColumn(
-                modifier = Modifier
-                    .height(160.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xFF0A0A0C)),
+            Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(devices) { dev ->
-                    val isSelected = dev.address == selected?.address
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(if (isSelected) Color(0xFF182234) else Color.Transparent)
-                            .clickable { onSelect(dev) }
-                            .padding(14.dp),
+                listOf(
+                    TransportMode.BLUETOOTH to "BT",
+                    TransportMode.WIFI_UDP to "Wi-Fi",
+                    TransportMode.USB_TCP to "USB",
+                ).forEach { (mode, label) ->
+                    val active = transportMode == mode
+                    Button(
+                        onClick = { if (!streaming) onSelectTransport(mode) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (active) Color(0xFF1D4ED8) else Color(0xFF111827),
+                        ),
+                        modifier = Modifier.weight(1f),
                     ) {
-                        Text(
-                            text = "${dev.name ?: "Unknown"} (${dev.address})",
-                            color = if (isSelected) Color.White else Color(0xFF9CA3AF),
-                        )
+                        Text(label, color = Color.White)
                     }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            when (transportMode) {
+                TransportMode.BLUETOOTH -> {
+                    Text("Paired Windows PC", color = Color(0xFF9CA3AF))
+                    Spacer(Modifier.height(6.dp))
+                    LazyColumn(
+                        modifier = Modifier
+                            .height(130.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF0A0A0C)),
+                    ) {
+                        items(devices) { dev ->
+                            val isSelected = dev.address == selected?.address
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(if (isSelected) Color(0xFF182234) else Color.Transparent)
+                                    .clickable { onSelect(dev) }
+                                    .padding(12.dp),
+                            ) {
+                                Text(
+                                    text = "${dev.name ?: "Unknown"} (${dev.address})",
+                                    color = if (isSelected) Color.White else Color(0xFF9CA3AF),
+                                )
+                            }
+                        }
+                    }
+                }
+                TransportMode.WIFI_UDP -> {
+                    OutlinedTextField(
+                        value = hostIp,
+                        onValueChange = onHostIpChange,
+                        label = { Text("PC IP (blank = Auto mDNS)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                TransportMode.USB_TCP -> {
+                    Text(
+                        "USB Mode: run 'adb reverse tcp:48110 tcp:48110' on PC",
+                        color = Color(0xFF9CA3AF),
+                    )
                 }
             }
         }
@@ -309,7 +363,7 @@ private fun AirMicScreen(
 
         Button(
             onClick = onToggleStream,
-            enabled = selected != null || streaming,
+            enabled = streaming || transportMode != TransportMode.BLUETOOTH || selected != null,
             colors = ButtonDefaults.buttonColors(
                 containerColor = if (streaming) Color(0xFF374151) else Color(0xFF059669),
             ),
@@ -319,7 +373,7 @@ private fun AirMicScreen(
                 .height(54.dp),
         ) {
             Text(
-                text = if (streaming) "Disconnect" else "Connect via BT RFCOMM",
+                text = if (streaming) "Disconnect" else "Connect (${transportMode.name})",
                 color = Color.White,
                 fontWeight = FontWeight.SemiBold,
             )
