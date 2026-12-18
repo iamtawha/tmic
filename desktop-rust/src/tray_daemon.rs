@@ -255,6 +255,8 @@ fn handle_ipc_client(
                     if writer.write_all(resp.as_bytes()).is_err() {
                         break;
                     }
+                } else if cmd == "QUIT" {
+                    return;
                 } else {
                     apply_ipc_command(cmd, dsp_cfg, bt_target_addr);
                 }
@@ -274,6 +276,7 @@ fn apply_ipc_command(cmd: &str, dsp_cfg: &DspConfig, bt_target_addr: &AtomicU64)
 
     let parse_bool = |s: Option<&str>| s == Some("1");
     match op {
+        "QUIT" => {}
         "MUTE" => dsp_cfg.muted.store(parse_bool(arg1), Ordering::Relaxed),
         "MON" => dsp_cfg.monitor_enabled.store(parse_bool(arg1), Ordering::Relaxed),
         "BYP" => dsp_cfg.bypass.store(parse_bool(arg1), Ordering::Relaxed),

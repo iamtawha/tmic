@@ -110,6 +110,22 @@ impl AirMicUiApp {
             }
         });
     }
+
+    fn start_download_update(&self, tag: String, url: String) {
+        if let Ok(mut st) = self.update_status.lock() {
+            *st = UpdateStatus::Downloading(tag);
+        }
+        let status_ref = Arc::clone(&self.update_status);
+        thread::spawn(move || {
+            let next = match updater::download_update_exe(&url) {
+                Ok(staged) => UpdateStatus::ReadyToRestart(staged),
+                Err(e) => UpdateStatus::Error(e),
+            };
+            if let Ok(mut st) = status_ref.lock() {
+                *st = next;
+            }
+        });
+    }
     fn send_cmd(&mut self, cmd: &str) {
         let _ = writeln!(self.writer, "{cmd}");
     }
@@ -472,7 +488,17 @@ impl eframe::App for AirMicUiApp {
                             }
                             UpdateStatus::Available { tag, url } => {
                                 if ui.small_button(format!("Update {tag} ⬇")).clicked() {
-                                    updater::open_url(&url);
+                                    self.start_download_update(tag, url);
+                                }
+                            }
+                            UpdateStatus::Downloading(tag) => {
+                                ui.label(RichText::new(format!("Downloading {tag}...")).size(11.0).color(ACCENT_AMBER));
+                            }
+                            UpdateStatus::ReadyToRestart(staged) => {
+                                if ui.small_button("Restart & Apply ↻").clicked()
+                                    && updater::apply_update_and_restart(&staged).is_ok()
+                                {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                 }
                             }
                             UpdateStatus::Error(err) => {

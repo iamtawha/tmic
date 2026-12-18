@@ -63,12 +63,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.File
 
 sealed interface AppUpdateState {
     data object Idle : AppUpdateState
     data object Checking : AppUpdateState
     data object UpToDate : AppUpdateState
     data class Available(val tag: String, val url: String) : AppUpdateState
+    data class Downloading(val tag: String) : AppUpdateState
     data class Error(val msg: String) : AppUpdateState
 }
 
@@ -134,8 +137,8 @@ class MainActivity : ComponentActivity() {
                         prefs.edit().putString("vol_mute_mode", mode.name).apply()
                     },
                     onCheckUpdate = { checkForUpdate() },
-                    onOpenUpdateUrl = { url ->
-                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    onOpenUpdateUrl = { tag, url ->
+                        downloadAndInstallApk(tag, url)
                     },
                 )
             }
@@ -274,6 +277,40 @@ class MainActivity : ComponentActivity() {
             runOnUiThread { updateState = nextState }
         }.start()
     }
+
+    private fun downloadAndInstallApk(tag: String, url: String) {
+        if (updateState is AppUpdateState.Downloading) return
+        updateState = AppUpdateState.Downloading(tag)
+        Thread {
+            try {
+                val apkFile = File(cacheDir, "airmic-update.apk")
+                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 15000
+                    readTimeout = 30000
+                    setRequestProperty("User-Agent", "AirMic-Android")
+                }
+                conn.inputStream.use { input ->
+                    apkFile.outputStream().use { output -> input.copyTo(output) }
+                }
+                val apkUri: Uri = FileProvider.getUriForFile(
+                    this,
+                    "${packageName}.fileprovider",
+                    apkFile,
+                )
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(apkUri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runOnUiThread {
+                    updateState = AppUpdateState.Idle
+                    startActivity(installIntent)
+                }
+            } catch (_: Exception) {
+                runOnUiThread { updateState = AppUpdateState.Error("Download failed") }
+            }
+        }.start()
+    }
 }
 
 @Composable
@@ -292,7 +329,7 @@ private fun AirMicScreen(
     onTogglePtt: (Boolean) -> Unit,
     onSelectVolumeMode: (VolumeMuteMode) -> Unit,
     onCheckUpdate: () -> Unit,
-    onOpenUpdateUrl: (String) -> Unit,
+    onOpenUpdateUrl: (String, String) -> Unit,
 ) {
     val view = LocalView.current
     val currentMuted by rememberUpdatedState(muted)
@@ -344,8 +381,9 @@ private fun AirMicScreen(
                     val (updText, updColor) = when (updateState) {
                         AppUpdateState.Idle -> "Check for Update" to Color(0xFF60A5FA)
                         AppUpdateState.Checking -> "Checking..." to Color(0xFFF59E0B)
-                        AppUpdateState.UpToDate -> "Up to date (v0.1.0) ✓" to emerald
+                        AppUpdateState.UpToDate -> "Up to date ✓" to emerald
                         is AppUpdateState.Available -> "Update ${updateState.tag} ⬇" to emerald
+                        is AppUpdateState.Downloading -> "Downloading ${updateState.tag}..." to Color(0xFFF59E0B)
                         is AppUpdateState.Error -> "${updateState.msg} · Retry" to crimson
                     }
                     Text(
@@ -355,7 +393,7 @@ private fun AirMicScreen(
                         fontWeight = FontWeight.Medium,
                         modifier = Modifier.clickable {
                             if (updateState is AppUpdateState.Available) {
-                                onOpenUpdateUrl(updateState.url)
+                                onOpenUpdateUrl(updateState.tag, updateState.url)
                             } else {
                                 onCheckUpdate()
                             }

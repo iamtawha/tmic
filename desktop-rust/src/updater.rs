@@ -1,4 +1,4 @@
-//! Lightweight GitHub Releases update checker (zero extra HTTP crate dependencies).
+//! Lightweight GitHub Releases in-place self-updater (zero extra HTTP crate deps).
 
 use std::process::Command;
 
@@ -12,6 +12,8 @@ pub enum UpdateStatus {
     Checking,
     UpToDate,
     Available { tag: String, url: String },
+    Downloading(String),
+    ReadyToRestart(String),
     Error(String),
 }
 
@@ -57,6 +59,38 @@ pub fn check_latest_release() -> UpdateStatus {
     UpdateStatus::Available { tag, url }
 }
 
+/// Downloads the new `.exe` to `%TEMP%\airmic-update.exe` (call from background thread).
+pub fn download_update_exe(url: &str) -> Result<String, String> {
+    let tmp_path = std::env::temp_dir().join("airmic-update.exe");
+    let tmp_str = tmp_path.to_string_lossy().to_string();
+    let status = Command::new("curl.exe")
+        .args(["-sL", "--fail", "--max-time", "60", "-o", &tmp_str, url])
+        .status()
+        .map_err(|e| format!("Download failed: {e}"))?;
+
+    if !status.success() {
+        return Err("Download failed".to_string());
+    }
+    Ok(tmp_str)
+}
+
+/// Replaces the current `.exe` in-place after processes exit, then relaunches AirMic.
+pub fn apply_update_and_restart(staged_exe: &str) -> Result<(), String> {
+    let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let target = current_exe.to_string_lossy().to_string();
+    let script = format!(
+        "Start-Sleep -Milliseconds 900; Stop-Process -Name airmic-desktop -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 400; Move-Item -LiteralPath '{}' -Destination '{}' -Force; Start-Process -FilePath '{}'",
+        staged_exe.replace('\'', "''"),
+        target.replace('\'', "''"),
+        target.replace('\'', "''")
+    );
+    Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .spawn()
+        .map_err(|e| format!("Failed to launch updater: {e}"))?;
+    Ok(())
+}
+
 fn find_exe_download_url(json: &str) -> Option<String> {
     let needle = "\"browser_download_url\"";
     let mut slice = json;
@@ -76,10 +110,6 @@ fn find_exe_download_url(json: &str) -> Option<String> {
         slice = rest;
     }
     None
-}
-
-pub fn open_url(url: &str) {
-    let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
 }
 
 fn extract_json_string(json: &str, key: &str) -> Option<String> {

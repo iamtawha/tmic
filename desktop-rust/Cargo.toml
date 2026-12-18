@@ -1,6 +1,6 @@
 [package]
 name = "airmic-desktop"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Ultra-low-latency Android-to-Windows virtual microphone client (Phase 1 CLI)"
 
