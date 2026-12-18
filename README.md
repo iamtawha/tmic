@@ -1,3 +1,7 @@
+<p align="center">
+  <b>English</b> | <a href="README.fa.md">فارسی</a> | <a href="README.ar.md">العربية</a>
+</p>
+
 # AirMic
 
 **Ultra-low-latency, lightweight Android-to-Windows virtual microphone** — a modern alternative to WO Mic.
