@@ -76,7 +76,6 @@ fn service_guid() -> GUID {
 /// Runs the Bluetooth RFCOMM server loop until `shutdown` is set.
 pub fn run_rfcomm_server(
     mut prod: HeapProd<f32>,
-    mut monitor_prod: Option<HeapProd<f32>>,
     stats: Arc<AudioStats>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), String> {
@@ -93,7 +92,6 @@ pub fn run_rfcomm_server(
     while !shutdown.load(Ordering::Relaxed) {
         match accept_and_stream(
             &mut prod,
-            monitor_prod.as_mut(),
             &stats,
             &shutdown,
             &mut decoder,
@@ -120,7 +118,6 @@ pub fn run_rfcomm_server(
 #[allow(clippy::too_many_arguments)]
 fn accept_and_stream(
     prod: &mut HeapProd<f32>,
-    mut monitor_prod: Option<&mut HeapProd<f32>>,
     stats: &Arc<AudioStats>,
     shutdown: &Arc<AtomicBool>,
     decoder: &mut OpusDecoder,
@@ -253,9 +250,6 @@ fn accept_and_stream(
                 Ok(decoded_samples) => {
                     let samples = &pcm_scratch[..decoded_samples];
                     let _ = prod.push_slice(samples);
-                    if let Some(mon) = monitor_prod.as_mut() {
-                        let _ = mon.push_slice(samples);
-                    }
                 }
                 Err(e) => {
                     eprintln!("[opus] decode error on seq {}: {e:?}", pkt.seq);

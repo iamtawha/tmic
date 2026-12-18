@@ -8,6 +8,7 @@ description = "Ultra-low-latency Android-to-Windows virtual microphone client (P
 cpal = "0.15"
 ringbuf = "0.4"
 audiopus = "0.3.0-rc.0"
+nnnoiseless = "0.5"
 clap = { version = "4.5", features = ["derive"] }
 
 [dependencies.windows]

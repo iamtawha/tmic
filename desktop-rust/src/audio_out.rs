@@ -1,4 +1,4 @@
-//! Real-time audio output backend (Thread 2).
+//! Real-time audio output backend + Jitter Buffer + DSP (Thread 2).
 //!
 //! Strict real-time rules:
 //! - ZERO heap allocations in the audio callback.
@@ -10,20 +10,26 @@ use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig};
-use ringbuf::traits::Consumer;
-use ringbuf::HeapCons;
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
 
-use crate::protocol::SAMPLE_RATE;
+use crate::dsp::{DspConfig, DspProcessor};
+use crate::protocol::{FRAME_SAMPLES_10MS, SAMPLE_RATE};
+
+/// Minimum jitter buffer fill before releasing audio after startup or underrun (20 ms).
+const JITTER_PRIME_SAMPLES: usize = FRAME_SAMPLES_10MS * 2;
 
 /// Lock-free telemetry shared between Thread 2 (Audio) and Thread 1/3 (CLI/UI).
 #[derive(Debug, Default)]
 pub struct AudioStats {
     /// Peak amplitude in `[0.0, 1.0]` stored as `f32::to_bits()`.
     pub peak_bits: AtomicU32,
-    /// Total output samples where the ring buffer underrun.
+    /// Total output frames where the ring buffer underrun.
     pub underruns: AtomicU64,
     /// Total decoded Opus packets pushed by Thread 1.
     pub packets_rx: AtomicU64,
+    /// Current ring buffer fill in milliseconds.
+    pub jitter_ms: AtomicU32,
 }
 
 impl AudioStats {
@@ -60,9 +66,7 @@ pub fn list_output_devices() -> Result<Vec<String>, String> {
     let devices = host
         .output_devices()
         .map_err(|e| format!("Failed to enumerate output devices: {e}"))?;
-    Ok(devices
-        .filter_map(|d| d.name().ok())
-        .collect())
+    Ok(devices.filter_map(|d| d.name().ok()).collect())
 }
 
 fn find_output_device(preferred: Option<&str>) -> Result<(Device, String), String> {
@@ -84,7 +88,6 @@ fn find_output_device(preferred: Option<&str>) -> Result<(Device, String), Strin
         return Err(format!("Output device matching '{target}' not found"));
     }
 
-    // Auto-detect VB-Cable ("CABLE Input")
     for dev in devices {
         if let Ok(name) = dev.name() {
             if name.to_lowercase().contains("cable input") {
@@ -96,26 +99,97 @@ fn find_output_device(preferred: Option<&str>) -> Result<(Device, String), Strin
     Err("VB-Cable ('CABLE Input') not found. Pass --device <name> to override.".to_string())
 }
 
+/// Pre-allocated state owned exclusively by the real-time audio callback.
+struct RealtimeAudioState {
+    consumer: HeapCons<f32>,
+    monitor_prod: Option<HeapProd<f32>>,
+    dsp: DspProcessor,
+    dsp_cfg: Arc<DspConfig>,
+    stats: Arc<AudioStats>,
+    block_480: [f32; FRAME_SAMPLES_10MS],
+    block_pos: usize,
+    priming: bool,
+}
+
+impl RealtimeAudioState {
+    #[inline]
+    fn next_sample(&mut self) -> (f32, bool) {
+        if self.block_pos >= FRAME_SAMPLES_10MS {
+            let avail = self.consumer.occupied_len();
+            self.stats
+                .jitter_ms
+                .store(((avail * 1000) / SAMPLE_RATE as usize) as u32, Ordering::Relaxed);
+
+            if self.priming {
+                if avail < JITTER_PRIME_SAMPLES {
+                    return (0.0, false);
+                }
+                self.priming = false;
+            }
+
+            if avail < FRAME_SAMPLES_10MS {
+                self.priming = true;
+                return (0.0, true);
+            }
+
+            let popped = self.consumer.pop_slice(&mut self.block_480);
+            if popped < FRAME_SAMPLES_10MS {
+                for s in &mut self.block_480[popped..] {
+                    *s = 0.0;
+                }
+                self.priming = true;
+            }
+
+            self.dsp.process_block_480(&mut self.block_480, &self.dsp_cfg);
+            if let Some(mon) = self.monitor_prod.as_mut() {
+                let _ = mon.push_slice(&self.block_480);
+            }
+            self.block_pos = 0;
+        }
+
+        let s = self.block_480[self.block_pos].clamp(-1.0, 1.0);
+        self.block_pos += 1;
+        (s, false)
+    }
+}
+
 impl CpalVirtualMicSink {
     pub fn start(
         preferred_device: Option<&str>,
-        mut consumer: HeapCons<f32>,
-        mut monitor_consumer: Option<HeapCons<f32>>,
+        monitor: bool,
+        consumer: HeapCons<f32>,
+        dsp_cfg: Arc<DspConfig>,
         stats: Arc<AudioStats>,
     ) -> Result<Self, String> {
         let (device, name) = find_output_device(preferred_device)?;
+
+        let (mon_prod, mon_cons) = if monitor {
+            let (p, c) = HeapRb::<f32>::new((SAMPLE_RATE as usize) / 10).split();
+            (Some(p), Some(c))
+        } else {
+            (None, None)
+        };
+
+        let mut rt_state = RealtimeAudioState {
+            consumer,
+            monitor_prod: mon_prod,
+            dsp: DspProcessor::new(),
+            dsp_cfg,
+            stats: Arc::clone(&stats),
+            block_480: [0.0; FRAME_SAMPLES_10MS],
+            block_pos: FRAME_SAMPLES_10MS,
+            priming: true,
+        };
+
         let primary_stream = build_output_stream(&device, move |out, channels| {
             let mut peak = 0.0_f32;
             let mut local_underruns = 0_u64;
 
             for frame in out.chunks_mut(channels) {
-                let sample = match consumer.try_pop() {
-                    Some(s) => s.clamp(-1.0, 1.0),
-                    None => {
-                        local_underruns += 1;
-                        0.0
-                    }
-                };
+                let (sample, underrun) = rt_state.next_sample();
+                if underrun {
+                    local_underruns += 1;
+                }
                 let abs = sample.abs();
                 if abs > peak {
                     peak = abs;
@@ -125,9 +199,12 @@ impl CpalVirtualMicSink {
                 }
             }
 
-            stats.store_peak(peak);
+            rt_state.stats.store_peak(peak);
             if local_underruns > 0 {
-                stats.underruns.fetch_add(local_underruns, Ordering::Relaxed);
+                rt_state
+                    .stats
+                    .underruns
+                    .fetch_add(local_underruns, Ordering::Relaxed);
             }
         })?;
 
@@ -135,7 +212,7 @@ impl CpalVirtualMicSink {
             .play()
             .map_err(|e| format!("Failed to start output stream on '{name}': {e}"))?;
 
-        let monitor_stream = if let Some(mut mon_cons) = monitor_consumer.take() {
+        let monitor_stream = if let Some(mut mon_cons) = mon_cons {
             let host = cpal::default_host();
             let mon_dev = host
                 .default_output_device()
@@ -195,35 +272,23 @@ where
             )
             .map_err(|e| format!("Failed to build f32 output stream: {e}")),
         SampleFormat::I16 => {
-            // Pre-allocate scratch once outside the real-time callback
-            let mut scratch = vec![0.0_f32; 4096 * channels.max(1)];
+            let mut i16_scratch = vec![0.0_f32; 4096 * channels.max(1)];
             device
                 .build_output_stream(
                     &config,
-                    move |data: &mut [f32], _| {
-                        let _ = &data;
+                    move |data: &mut [i16], _| {
+                        let needed = data.len().min(i16_scratch.len());
+                        fill_fn(&mut i16_scratch[..needed], channels);
+                        for (dst, &src) in data[..needed].iter_mut().zip(&i16_scratch[..needed]) {
+                            *dst = (src.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                        }
+                        for dst in &mut data[needed..] {
+                            *dst = 0;
+                        }
                     },
                     err_cb,
                     None,
                 )
-                .or_else(|_| {
-                    let mut i16_scratch = std::mem::take(&mut scratch);
-                    device.build_output_stream(
-                        &config,
-                        move |data: &mut [i16], _| {
-                            let needed = data.len().min(i16_scratch.len());
-                            fill_fn(&mut i16_scratch[..needed], channels);
-                            for (dst, &src) in data[..needed].iter_mut().zip(&i16_scratch[..needed]) {
-                                *dst = (src.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                            }
-                            for dst in &mut data[needed..] {
-                                *dst = 0;
-                            }
-                        },
-                        err_cb,
-                        None,
-                    )
-                })
                 .map_err(|e| format!("Failed to build i16 output stream: {e}"))
         }
         other => Err(format!("Unsupported output sample format: {other:?}")),

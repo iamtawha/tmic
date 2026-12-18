@@ -1,5 +1,6 @@
 mod audio_out;
 mod bt_rfcomm;
+mod dsp;
 mod protocol;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,17 +8,37 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use ringbuf::traits::Split;
 use ringbuf::HeapRb;
 
 use crate::audio_out::{list_output_devices, AudioSink, AudioStats, CpalVirtualMicSink};
+use crate::dsp::{DspConfig, EqPreset};
 use crate::protocol::SAMPLE_RATE;
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliPreset {
+    Neutral,
+    Meeting,
+    Podcast,
+    Discord,
+}
+
+impl From<CliPreset> for EqPreset {
+    fn from(value: CliPreset) -> Self {
+        match value {
+            CliPreset::Neutral => EqPreset::Neutral,
+            CliPreset::Meeting => EqPreset::MeetingClarity,
+            CliPreset::Podcast => EqPreset::PodcastWarmth,
+            CliPreset::Discord => EqPreset::DiscordClean,
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
-#[command(name = "airmic-desktop", about = "AirMic Phase 1 CLI (BT RFCOMM -> VB-Cable)")]
+#[command(name = "airmic-desktop", about = "AirMic Windows Client (BT RFCOMM + Real-Time DSP)")]
 struct Cli {
-    /// Route processed audio to default headphones as well for live monitoring.
+    /// Route DSP-processed audio to default headphones for live monitoring.
     #[arg(long)]
     monitor: bool,
 
@@ -28,6 +49,30 @@ struct Cli {
     /// List available Windows audio output devices and exit.
     #[arg(long)]
     list_devices: bool,
+
+    /// Voice EQ preset.
+    #[arg(long, value_enum, default_value_t = CliPreset::Discord)]
+    preset: CliPreset,
+
+    /// Noise gate threshold in dBFS (-80 to -10).
+    #[arg(long, default_value_t = -48.0)]
+    gate_db: f32,
+
+    /// Disable AI noise cancellation (nnnoiseless).
+    #[arg(long)]
+    no_denoise: bool,
+
+    /// Disable noise gate.
+    #[arg(long)]
+    no_gate: bool,
+
+    /// Disable AGC / compressor.
+    #[arg(long)]
+    no_agc: bool,
+
+    /// Bypass all DSP stages (raw Opus PCM output).
+    #[arg(long)]
+    bypass_dsp: bool,
 }
 
 fn main() {
@@ -48,23 +93,26 @@ fn main() {
         return;
     }
 
-    // ~100ms lock-free ring buffer capacity at 48 kHz mono
-    let rb_capacity = (SAMPLE_RATE as usize) / 10;
+    // ~150ms lock-free ring buffer capacity at 48 kHz mono
+    let rb_capacity = (SAMPLE_RATE as usize * 150) / 1000;
     let (prod, cons) = HeapRb::<f32>::new(rb_capacity).split();
-    let (mon_prod, mon_cons) = if cli.monitor {
-        let (p, c) = HeapRb::<f32>::new(rb_capacity).split();
-        (Some(p), Some(c))
-    } else {
-        (None, None)
-    };
+
+    let dsp_cfg = Arc::new(DspConfig::default());
+    dsp_cfg.bypass.store(cli.bypass_dsp, Ordering::Relaxed);
+    dsp_cfg.gate_enabled.store(!cli.no_gate, Ordering::Relaxed);
+    dsp_cfg.set_gate_threshold_db(cli.gate_db);
+    dsp_cfg.denoise_enabled.store(!cli.no_denoise, Ordering::Relaxed);
+    dsp_cfg.agc_enabled.store(!cli.no_agc, Ordering::Relaxed);
+    dsp_cfg.set_eq_preset(cli.preset.into());
 
     let stats = Arc::new(AudioStats::default());
     let shutdown = Arc::new(AtomicBool::new(false));
 
     let sink = match CpalVirtualMicSink::start(
         cli.device.as_deref(),
+        cli.monitor,
         cons,
-        mon_cons,
+        Arc::clone(&dsp_cfg),
         Arc::clone(&stats),
     ) {
         Ok(s) => s,
@@ -75,20 +123,22 @@ fn main() {
     };
 
     println!(
-        "[audio] Output active: '{}' (monitor={})",
+        "[audio] Output active: '{}' (monitor={}, dsp_bypass={}, preset={:?}, denoise={})",
         sink.device_name(),
-        cli.monitor
+        cli.monitor,
+        cli.bypass_dsp,
+        cli.preset,
+        !cli.no_denoise
     );
 
     let bt_stats = Arc::clone(&stats);
     let bt_shutdown = Arc::clone(&shutdown);
     let bt_handle = thread::spawn(move || {
-        if let Err(e) = bt_rfcomm::run_rfcomm_server(prod, mon_prod, bt_stats, bt_shutdown) {
+        if let Err(e) = bt_rfcomm::run_rfcomm_server(prod, bt_stats, bt_shutdown) {
             eprintln!("[bt] Fatal error: {e}");
         }
     });
 
-    // Periodic telemetry log until user interrupts (Ctrl+C terminates process cleanly)
     loop {
         thread::sleep(Duration::from_secs(2));
         if shutdown.load(Ordering::Relaxed) {
@@ -96,9 +146,12 @@ fn main() {
         }
         let pkts = stats.packets_rx.load(Ordering::Relaxed);
         let peak = stats.load_peak();
+        let jitter_ms = stats.jitter_ms.load(Ordering::Relaxed);
         let underruns = stats.underruns.load(Ordering::Relaxed);
         if pkts > 0 {
-            println!("[stats] rx_packets={pkts} peak={peak:.3} underruns={underruns}");
+            println!(
+                "[stats] rx_packets={pkts} peak={peak:.3} jitter_buf={jitter_ms}ms underruns={underruns}"
+            );
         }
     }
 
