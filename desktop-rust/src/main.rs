@@ -2,6 +2,7 @@ mod audio_out;
 mod bt_rfcomm;
 mod dsp;
 mod protocol;
+mod tray_daemon;
 mod transport;
 mod ui;
 
@@ -83,10 +84,22 @@ struct Cli {
     /// Run in headless CLI mode without UI/Tray.
     #[arg(long)]
     headless: bool,
+
+    /// Internal flag: launch only the UI window connected to the tray daemon.
+    #[arg(long, hide = true)]
+    ui_only: bool,
 }
 
 fn main() {
     let cli = Cli::parse();
+
+    if cli.ui_only {
+        if let Err(e) = ui::run_ui_client() {
+            eprintln!("[ui] {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     if cli.list_devices {
         match list_output_devices() {
@@ -175,7 +188,7 @@ fn main() {
                 );
             }
         }
-    } else if let Err(e) = ui::run_ui(
+    } else if let Err(e) = tray_daemon::run_tray_daemon(
         sink.device_name().to_string(),
         cli.minimized,
         dsp_cfg,
@@ -183,7 +196,7 @@ fn main() {
         bt_target_addr,
         Arc::clone(&shutdown),
     ) {
-        eprintln!("[ui] Fatal error: {e}");
+        eprintln!("[tray] Fatal error: {e}");
     }
 
     shutdown.store(true, Ordering::Relaxed);

@@ -1,20 +1,17 @@
-//! Decoupled Studio-Grade Dark UI + Windows System Tray + Global Hotkey (Thread 3).
+//! Decoupled Studio-Grade Dark UI (`--ui-only` subprocess talking to tray_daemon via IPC).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, Vec2};
-use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use qrcode::{Color as QrColor, QrCode};
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::audio_out::{AudioStats, TransportKind};
+use crate::audio_out::TransportKind;
 use crate::bt_rfcomm::{self, BtDeviceInfo};
-use crate::dsp::{DspConfig, EqPreset};
+use crate::dsp::EqPreset;
 use crate::protocol::DEFAULT_NET_PORT;
+use crate::tray_daemon::CONTROL_IPC_ADDR;
 
 const BG_CANVAS: Color32 = Color32::from_rgb(10, 12, 16);
 const BG_CARD: Color32 = Color32::from_rgb(18, 22, 31);
@@ -25,69 +22,52 @@ const ACCENT_RED: Color32 = Color32::from_rgb(239, 68, 68);
 const ACCENT_BLUE: Color32 = Color32::from_rgb(37, 99, 235);
 const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
 
-pub fn run_ui(
+#[derive(Default)]
+struct RemoteSnapshot {
+    connected: bool,
+    transport: u8,
+    muted: bool,
+    vad_active: bool,
+    peak: f32,
+    jitter_ms: u32,
+    packets_rx: u64,
+    underruns: u64,
+    monitor: bool,
+    bypass: bool,
+    input_gain_db: f32,
+    denoise_on: bool,
+    gate_on: bool,
+    gate_db: f32,
+    agc_on: bool,
+    eq_on: bool,
+    preset: u8,
+    eq_low: f32,
+    eq_mid: f32,
+    eq_high: f32,
+    bt_addr: u64,
     output_device: String,
-    start_minimized: bool,
-    dsp_cfg: Arc<DspConfig>,
-    stats: Arc<AudioStats>,
-    bt_target_addr: Arc<AtomicU64>,
-    shutdown: Arc<AtomicBool>,
-) -> Result<(), String> {
-    let menu = Menu::new();
-    let item_show = MenuItem::new("Show / Hide AirMic", true, None);
-    let item_mute = MenuItem::new("Toggle Mute (Ctrl+Shift+M)", true, None);
-    let item_exit = MenuItem::new("Exit", true, None);
-    let id_show = item_show.id().clone();
-    let id_mute = item_mute.id().clone();
-    let id_exit = item_exit.id().clone();
+}
 
-    menu.append_items(&[
-        &item_show,
-        &item_mute,
-        &PredefinedMenuItem::separator(),
-        &item_exit,
-    ])
-    .map_err(|e| format!("Failed to build tray menu: {e}"))?;
-
-    let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip("AirMic — Studio Virtual Microphone")
-        .with_icon(build_tray_icon())
-        .build()
-        .map_err(|e| format!("Failed to create tray icon: {e}"))?;
-
-    let hotkey_mgr = GlobalHotKeyManager::new().ok();
-    let mute_hotkey = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyM);
-    let mute_hotkey_id = mute_hotkey.id();
-    if let Some(mgr) = hotkey_mgr.as_ref() {
-        let _ = mgr.register(mute_hotkey);
-    }
+pub fn run_ui_client() -> Result<(), String> {
+    let stream = TcpStream::connect(CONTROL_IPC_ADDR)
+        .map_err(|e| format!("Failed to connect to AirMic daemon ({CONTROL_IPC_ADDR}): {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let writer = stream.try_clone().map_err(|e| e.to_string())?;
+    let reader = BufReader::new(stream);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("AirMic Studio")
             .with_inner_size([420.0, 690.0])
-            .with_resizable(false)
-            .with_visible(!start_minimized),
+            .with_resizable(false),
         ..Default::default()
     };
 
-    let bt_devices = bt_rfcomm::list_paired_bt_devices();
-    let app = AirMicApp {
-        output_device,
-        dsp_cfg,
-        stats,
-        bt_target_addr,
-        bt_devices,
-        shutdown: Arc::clone(&shutdown),
-        visible: !start_minimized,
-        should_exit: false,
-        _tray: tray,
-        _hotkey_mgr: hotkey_mgr,
-        mute_hotkey_id,
-        id_show,
-        id_mute,
-        id_exit,
+    let app = AirMicUiApp {
+        writer,
+        reader,
+        snap: RemoteSnapshot::default(),
+        bt_devices: bt_rfcomm::list_paired_bt_devices(),
     };
 
     eframe::run_native(
@@ -98,104 +78,73 @@ pub fn run_ui(
             Ok(Box::new(app))
         }),
     )
-    .map_err(|e| format!("UI error: {e}"))?;
-
-    shutdown.store(true, Ordering::Relaxed);
-    Ok(())
+    .map_err(|e| format!("UI error: {e}"))
 }
 
-struct AirMicApp {
-    output_device: String,
-    dsp_cfg: Arc<DspConfig>,
-    stats: Arc<AudioStats>,
-    bt_target_addr: Arc<AtomicU64>,
+struct AirMicUiApp {
+    writer: TcpStream,
+    reader: BufReader<TcpStream>,
+    snap: RemoteSnapshot,
     bt_devices: Vec<BtDeviceInfo>,
-    shutdown: Arc<AtomicBool>,
-    visible: bool,
-    should_exit: bool,
-    _tray: TrayIcon,
-    _hotkey_mgr: Option<GlobalHotKeyManager>,
-    mute_hotkey_id: u32,
-    id_show: MenuId,
-    id_mute: MenuId,
-    id_exit: MenuId,
 }
 
-impl AirMicApp {
-    fn toggle_mute(&self) {
-        let prev = self.dsp_cfg.muted.load(Ordering::Relaxed);
-        self.dsp_cfg.muted.store(!prev, Ordering::Relaxed);
+impl AirMicUiApp {
+    fn send_cmd(&mut self, cmd: &str) {
+        let _ = writeln!(self.writer, "{cmd}");
     }
 
-    fn set_visible(&mut self, ctx: &egui::Context, show: bool) {
-        self.visible = show;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(show));
-        if show {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    fn poll_snapshot(&mut self) -> bool {
+        if writeln!(self.writer, "GET").is_err() {
+            return false;
         }
-    }
-
-    fn poll_system_events(&mut self, ctx: &egui::Context) {
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = ev
-            {
-                self.set_visible(ctx, !self.visible);
-            }
+        let mut line = String::new();
+        if self.reader.read_line(&mut line).is_err() {
+            return false;
         }
-
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            if ev.id == self.id_show {
-                self.set_visible(ctx, !self.visible);
-            } else if ev.id == self.id_mute {
-                self.toggle_mute();
-            } else if ev.id == self.id_exit {
-                self.should_exit = true;
-                self.shutdown.store(true, Ordering::Relaxed);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 23 || parts[0] != "STAT" {
+            return true;
         }
-
-        while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
-            if ev.id == self.mute_hotkey_id && ev.state == HotKeyState::Pressed {
-                self.toggle_mute();
-            }
-        }
+        self.snap.connected = parts[1] == "1";
+        self.snap.transport = parts[2].parse().unwrap_or(0);
+        self.snap.muted = parts[3] == "1";
+        self.snap.vad_active = parts[4] == "1";
+        self.snap.peak = parts[5].parse().unwrap_or(0.0);
+        self.snap.jitter_ms = parts[6].parse().unwrap_or(0);
+        self.snap.packets_rx = parts[7].parse().unwrap_or(0);
+        self.snap.underruns = parts[8].parse().unwrap_or(0);
+        self.snap.monitor = parts[9] == "1";
+        self.snap.bypass = parts[10] == "1";
+        self.snap.input_gain_db = parts[11].parse().unwrap_or(0.0);
+        self.snap.denoise_on = parts[12] == "1";
+        self.snap.gate_on = parts[13] == "1";
+        self.snap.gate_db = parts[14].parse().unwrap_or(-46.0);
+        self.snap.agc_on = parts[15] == "1";
+        self.snap.eq_on = parts[16] == "1";
+        self.snap.preset = parts[17].parse().unwrap_or(3);
+        self.snap.eq_low = parts[18].parse().unwrap_or(0.0);
+        self.snap.eq_mid = parts[19].parse().unwrap_or(0.0);
+        self.snap.eq_high = parts[20].parse().unwrap_or(0.0);
+        self.snap.bt_addr = parts[21].parse().unwrap_or(0);
+        self.snap.output_device = parts[22].replace('_', " ");
+        true
     }
 }
 
-impl eframe::App for AirMicApp {
+impl eframe::App for AirMicUiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_system_events(ctx);
-
-        if ctx.input(|i| i.viewport().close_requested()) && !self.should_exit {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.set_visible(ctx, false);
-        }
-
-        let interval_ms = if self.visible { 33 } else { 150 };
-        ctx.request_repaint_after(Duration::from_millis(interval_ms));
-
-        if !self.visible {
+        if !self.poll_snapshot() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
+        ctx.request_repaint_after(Duration::from_millis(33));
 
-        let connected = self.stats.connected.load(Ordering::Relaxed);
-        let transport = TransportKind::from_u8(self.stats.active_transport.load(Ordering::Relaxed));
-        let muted = self.dsp_cfg.muted.load(Ordering::Relaxed);
-        let vad_active = !muted && self.dsp_cfg.vad_active.load(Ordering::Relaxed);
-        let peak = if muted { 0.0 } else { self.stats.load_peak() };
-        let peak_db = if peak > 1e-4 {
-            20.0 * peak.log10()
+        let transport = TransportKind::from_u8(self.snap.transport);
+        let peak_db = if !self.snap.muted && self.snap.peak > 1e-4 {
+            20.0 * self.snap.peak.log10()
         } else {
             -60.0
         };
-        let jitter_ms = self.stats.jitter_ms.load(Ordering::Relaxed);
-        let pkts = self.stats.packets_rx.load(Ordering::Relaxed);
-        let underruns = self.stats.underruns.load(Ordering::Relaxed);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(14.0))
@@ -204,11 +153,11 @@ impl eframe::App for AirMicApp {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(RichText::new("AirMic").size(20.0).strong().color(Color32::WHITE));
-                        ui.label(RichText::new(&self.output_device).size(11.0).color(TEXT_MUTED));
+                        ui.label(RichText::new(&self.snap.output_device).size(11.0).color(TEXT_MUTED));
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let badge_color = if connected { ACCENT_GREEN } else { ACCENT_AMBER };
+                        let badge_color = if self.snap.connected { ACCENT_GREEN } else { ACCENT_AMBER };
                         egui::Frame::new()
                             .fill(badge_color.gamma_multiply(0.16))
                             .stroke(Stroke::new(1.0_f32, badge_color.gamma_multiply(0.5)))
@@ -231,28 +180,31 @@ impl eframe::App for AirMicApp {
                 studio_card(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("INPUT SIGNAL").size(11.0).strong().color(TEXT_MUTED));
-                        if vad_active {
+                        if self.snap.vad_active && !self.snap.muted {
                             ui.label(RichText::new("● VOICE").size(10.5).strong().color(ACCENT_GREEN));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
-                                RichText::new(format!("{peak_db:.0} dBFS  ·  Buf {jitter_ms}ms  ·  Drop {underruns}"))
-                                    .size(11.0)
-                                    .color(TEXT_MUTED),
+                                RichText::new(format!(
+                                    "{peak_db:.0} dBFS  ·  Buf {}ms  ·  Drop {}",
+                                    self.snap.jitter_ms, self.snap.underruns
+                                ))
+                                .size(11.0)
+                                .color(TEXT_MUTED),
                             );
                         });
                     });
                     ui.add_space(6.0);
-                    draw_dbfs_vu(ui, peak_db, muted);
+                    draw_dbfs_vu(ui, peak_db, self.snap.muted);
                     ui.add_space(10.0);
 
                     ui.horizontal(|ui| {
-                        let mute_label = if muted {
+                        let mute_label = if self.snap.muted {
                             "MUTED  (Ctrl+Shift+M)"
                         } else {
                             "LIVE  (Ctrl+Shift+M)"
                         };
-                        let btn_fill = if muted {
+                        let btn_fill = if self.snap.muted {
                             Color32::from_rgb(153, 27, 27)
                         } else {
                             ACCENT_BLUE
@@ -265,10 +217,11 @@ impl eframe::App for AirMicApp {
                         .corner_radius(CornerRadius::same(8))
                         .min_size(Vec2::new(mute_w, 36.0));
                         if ui.add(mute_btn).clicked() {
-                            self.toggle_mute();
+                            let next = u8::from(!self.snap.muted);
+                            self.send_cmd(&format!("MUTE {next}"));
                         }
 
-                        let mon_on = self.dsp_cfg.monitor_enabled.load(Ordering::Relaxed);
+                        let mon_on = self.snap.monitor;
                         let mon_btn = egui::Button::new(
                             RichText::new(if mon_on { "🎧 Monitor" } else { "Monitor Off" })
                                 .size(11.5)
@@ -279,7 +232,8 @@ impl eframe::App for AirMicApp {
                         .corner_radius(CornerRadius::same(8))
                         .min_size(Vec2::new(100.0, 36.0));
                         if ui.add(mon_btn).clicked() {
-                            self.dsp_cfg.monitor_enabled.store(!mon_on, Ordering::Relaxed);
+                            let next = u8::from(!mon_on);
+                            self.send_cmd(&format!("MON {next}"));
                         }
                     });
                 });
@@ -291,12 +245,12 @@ impl eframe::App for AirMicApp {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("BLUETOOTH PHONE").size(11.0).strong().color(TEXT_MUTED));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(format!("Pkts: {pkts}")).size(10.5).color(TEXT_MUTED));
+                            ui.label(RichText::new(format!("Pkts: {}", self.snap.packets_rx)).size(10.5).color(TEXT_MUTED));
                         });
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        let current_addr = self.bt_target_addr.load(Ordering::Relaxed);
+                        let current_addr = self.snap.bt_addr;
                         let selected_label = if current_addr == 0 {
                             "Select paired phone...".to_string()
                         } else {
@@ -306,20 +260,24 @@ impl eframe::App for AirMicApp {
                                 .map(|d| format!("{} ({})", d.name, d.mac))
                                 .unwrap_or_else(|| "Selected".to_string())
                         };
+                        let mut new_addr: Option<u64> = None;
                         egui::ComboBox::from_id_salt("bt_device_combo")
                             .selected_text(selected_label)
                             .width(ui.available_width() - 38.0)
                             .show_ui(ui, |ui| {
                                 if ui.selectable_label(current_addr == 0, "Off (USB / Wi-Fi only)").clicked() {
-                                    self.bt_target_addr.store(0, Ordering::Relaxed);
+                                    new_addr = Some(0);
                                 }
                                 for dev in &self.bt_devices {
                                     let label = format!("{} ({})", dev.name, dev.mac);
                                     if ui.selectable_label(current_addr == dev.addr, label).clicked() {
-                                        self.bt_target_addr.store(dev.addr, Ordering::Relaxed);
+                                        new_addr = Some(dev.addr);
                                     }
                                 }
                             });
+                        if let Some(addr) = new_addr {
+                            self.send_cmd(&format!("BT_ADDR {addr}"));
+                        }
                         if ui
                             .add_sized([28.0, 24.0], egui::Button::new("↻"))
                             .on_hover_text("Refresh paired Bluetooth devices")
@@ -337,17 +295,16 @@ impl eframe::App for AirMicApp {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("STUDIO DSP RACK").size(11.0).strong().color(TEXT_MUTED));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let mut bypass = self.dsp_cfg.bypass.load(Ordering::Relaxed);
+                            let mut bypass = self.snap.bypass;
                             if toggle_row(ui, "Bypass", &mut bypass) {
-                                self.dsp_cfg.bypass.store(bypass, Ordering::Relaxed);
+                                self.send_cmd(&format!("BYP {}", u8::from(bypass)));
                             }
                         });
                     });
                     ui.add_space(6.0);
 
-                    let bypass = self.dsp_cfg.bypass.load(Ordering::Relaxed);
-                    ui.add_enabled_ui(!bypass, |ui| {
-                        let mut in_gain = self.dsp_cfg.input_gain_db();
+                    ui.add_enabled_ui(!self.snap.bypass, |ui| {
+                        let mut in_gain = self.snap.input_gain_db;
                         if ui
                             .add(
                                 egui::Slider::new(&mut in_gain, -12.0..=18.0)
@@ -357,23 +314,21 @@ impl eframe::App for AirMicApp {
                             )
                             .changed()
                         {
-                            self.dsp_cfg.set_input_gain_db(in_gain);
+                            self.send_cmd(&format!("IN_GAIN {in_gain:.2}"));
                         }
 
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            let mut denoise_on = self.dsp_cfg.denoise_enabled.load(Ordering::Relaxed);
-                            if toggle_row(ui, "AI Denoise (RNNoise)", &mut denoise_on) {
-                                self.dsp_cfg.denoise_enabled.store(denoise_on, Ordering::Relaxed);
-                            }
-                        });
+                        let mut denoise_on = self.snap.denoise_on;
+                        if toggle_row(ui, "AI Denoise (RNNoise)", &mut denoise_on) {
+                            self.send_cmd(&format!("DEN_ON {}", u8::from(denoise_on)));
+                        }
 
                         ui.horizontal(|ui| {
-                            let mut gate_on = self.dsp_cfg.gate_enabled.load(Ordering::Relaxed);
+                            let mut gate_on = self.snap.gate_on;
                             if toggle_row(ui, "Noise Gate", &mut gate_on) {
-                                self.dsp_cfg.gate_enabled.store(gate_on, Ordering::Relaxed);
+                                self.send_cmd(&format!("GATE_ON {}", u8::from(gate_on)));
                             }
-                            let mut gate_db = self.dsp_cfg.gate_threshold_db();
+                            let mut gate_db = self.snap.gate_db;
                             if ui
                                 .add_enabled(
                                     gate_on,
@@ -383,26 +338,26 @@ impl eframe::App for AirMicApp {
                                 )
                                 .changed()
                             {
-                                self.dsp_cfg.set_gate_threshold_db(gate_db);
+                                self.send_cmd(&format!("GATE_DB {gate_db:.2}"));
                             }
                         });
 
                         ui.horizontal(|ui| {
-                            let mut agc_on = self.dsp_cfg.agc_enabled.load(Ordering::Relaxed);
+                            let mut agc_on = self.snap.agc_on;
                             if toggle_row(ui, "AGC & Limiter", &mut agc_on) {
-                                self.dsp_cfg.agc_enabled.store(agc_on, Ordering::Relaxed);
+                                self.send_cmd(&format!("AGC_ON {}", u8::from(agc_on)));
                             }
                             ui.add_space(16.0);
-                            let mut eq_on = self.dsp_cfg.eq_enabled.load(Ordering::Relaxed);
+                            let mut eq_on = self.snap.eq_on;
                             if toggle_row(ui, "3-Band EQ", &mut eq_on) {
-                                self.dsp_cfg.eq_enabled.store(eq_on, Ordering::Relaxed);
+                                self.send_cmd(&format!("EQ_ON {}", u8::from(eq_on)));
                             }
                         });
 
-                        let eq_on = self.dsp_cfg.eq_enabled.load(Ordering::Relaxed);
-                        let current_preset = self.dsp_cfg.eq_preset();
-                        ui.add_enabled_ui(eq_on, |ui| {
+                        let current_preset = EqPreset::from_u8(self.snap.preset);
+                        ui.add_enabled_ui(self.snap.eq_on, |ui| {
                             ui.add_space(6.0);
+                            let mut picked_preset: Option<EqPreset> = None;
                             ui.horizontal(|ui| {
                                 for (preset, name) in [
                                     (EqPreset::Neutral, "Neutral"),
@@ -419,12 +374,16 @@ impl eframe::App for AirMicApp {
                                     .fill(if active { ACCENT_BLUE } else { BG_CANVAS })
                                     .corner_radius(CornerRadius::same(6));
                                     if ui.add(btn).clicked() {
-                                        self.dsp_cfg.set_eq_preset(preset);
+                                        picked_preset = Some(preset);
                                     }
                                 }
                             });
+                            if let Some(p) = picked_preset {
+                                self.send_cmd(&format!("PRESET {}", p as u8));
+                            }
 
-                            let (mut low, mut mid, mut high) = self.dsp_cfg.eq_bands_db();
+                            let (mut low, mut mid, mut high) =
+                                (self.snap.eq_low, self.snap.eq_mid, self.snap.eq_high);
                             let mut eq_changed = false;
                             eq_changed |= ui
                                 .add(egui::Slider::new(&mut low, -12.0..=12.0).text("Bass").suffix(" dB").step_by(0.5))
@@ -436,7 +395,7 @@ impl eframe::App for AirMicApp {
                                 .add(egui::Slider::new(&mut high, -12.0..=12.0).text("Treble").suffix(" dB").step_by(0.5))
                                 .changed();
                             if eq_changed {
-                                self.dsp_cfg.set_eq_bands_db(low, mid, high);
+                                self.send_cmd(&format!("EQ_BANDS {low:.2} {mid:.2} {high:.2}"));
                             }
                         });
                     });
@@ -542,28 +501,6 @@ fn configure_studio_theme(ctx: &egui::Context) {
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(39, 47, 64);
     visuals.widgets.active.bg_fill = ACCENT_BLUE;
     ctx.set_visuals(visuals);
-}
-
-fn build_tray_icon() -> Icon {
-    const SIZE: usize = 16;
-    let mut rgba = vec![0_u8; SIZE * SIZE * 4];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let dx = x as f32 - 7.5;
-            let dy = y as f32 - 7.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = (y * SIZE + x) * 4;
-            if dist <= 6.5 {
-                rgba[idx] = 16;
-                rgba[idx + 1] = 185;
-                rgba[idx + 2] = 129;
-                rgba[idx + 3] = 255;
-            }
-        }
-    }
-    Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).unwrap_or_else(|_| {
-        Icon::from_rgba(vec![255; 4], 1, 1).expect("1x1 fallback icon")
-    })
 }
 
 fn draw_qr_code(ui: &mut egui::Ui, code: &QrCode) {
