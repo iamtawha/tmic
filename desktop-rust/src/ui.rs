@@ -60,7 +60,8 @@ pub fn run_ui_client() -> Result<(), String> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("AirMic Studio")
+            .with_title(format!("AirMic Studio v{CURRENT_VERSION}"))
+            .with_icon(std::sync::Arc::new(build_window_icon()))
             .with_inner_size([420.0, 715.0])
             .with_resizable(false),
         ..Default::default()
@@ -172,7 +173,14 @@ impl eframe::App for AirMicUiApp {
                 // Header
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("AirMic").size(20.0).strong().color(Color32::WHITE));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("AirMic").size(20.0).strong().color(Color32::WHITE));
+                            ui.label(
+                                RichText::new(format!("v{CURRENT_VERSION}"))
+                                    .size(11.0)
+                                    .color(ACCENT_GREEN),
+                            );
+                        });
                         ui.label(RichText::new(&self.snap.output_device).size(11.0).color(TEXT_MUTED));
                     });
 
@@ -560,6 +568,36 @@ fn configure_studio_theme(ctx: &egui::Context) {
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(39, 47, 64);
     visuals.widgets.active.bg_fill = ACCENT_BLUE;
     ctx.set_visuals(visuals);
+}
+
+fn build_window_icon() -> egui::IconData {
+    const SIZE: usize = 32;
+    let mut rgba = vec![0_u8; SIZE * SIZE * 4];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = x as f32 - 15.5;
+            let dy = y as f32 - 15.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = (y * SIZE + x) * 4;
+            if dist <= 14.5 {
+                // Dark obsidian badge with emerald mic core
+                let (r, g, b) = if dist <= 6.5 || dist >= 12.0 {
+                    (16, 185, 129)
+                } else {
+                    (18, 22, 31)
+                };
+                rgba[idx] = r;
+                rgba[idx + 1] = g;
+                rgba[idx + 2] = b;
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: SIZE as u32,
+        height: SIZE as u32,
+    }
 }
 
 fn draw_qr_code(ui: &mut egui::Ui, code: &QrCode) {

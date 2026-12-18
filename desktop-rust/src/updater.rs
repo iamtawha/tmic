@@ -50,11 +50,32 @@ pub fn check_latest_release() -> UpdateStatus {
         return UpdateStatus::UpToDate;
     }
 
-    let url = extract_json_string(&body, "browser_download_url")
+    let url = find_exe_download_url(&body)
         .or_else(|| extract_json_string(&body, "html_url"))
         .unwrap_or_else(|| RELEASES_PAGE.to_string());
 
     UpdateStatus::Available { tag, url }
+}
+
+fn find_exe_download_url(json: &str) -> Option<String> {
+    let needle = "\"browser_download_url\"";
+    let mut slice = json;
+    while let Some(idx) = slice.find(needle) {
+        let rest = &slice[idx + needle.len()..];
+        if let Some(colon) = rest.find(':') {
+            let after = rest[colon + 1..].trim_start();
+            if let Some(stripped) = after.strip_prefix('"') {
+                if let Some(end) = stripped.find('"') {
+                    let url = &stripped[..end];
+                    if url.ends_with(".exe") {
+                        return Some(url.to_string());
+                    }
+                }
+            }
+        }
+        slice = rest;
+    }
+    None
 }
 
 pub fn open_url(url: &str) {
