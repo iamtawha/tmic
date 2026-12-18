@@ -130,6 +130,7 @@ class MainActivity : ComponentActivity() {
                     onSetMuted = { targetMuted -> setMuteWithHaptic(targetMuted) },
                     onTogglePtt = { enabled ->
                         pushToTalk = enabled
+                        prefs.edit().putBoolean("ptt_enabled", enabled).apply()
                         if (enabled) setMuteWithHaptic(true)
                     },
                     onSelectVolumeMode = { mode ->
@@ -143,6 +144,18 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        MicForegroundService.isActivityForeground.set(true)
+        muted = MicForegroundService.isMuted.get()
+        streaming = MicForegroundService.isStreaming.get()
+    }
+
+    override fun onPause() {
+        MicForegroundService.isActivityForeground.set(false)
+        super.onPause()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {

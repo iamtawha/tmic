@@ -8,12 +8,19 @@ import android.app.Service
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.VolumeProvider
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import java.io.OutputStream
@@ -49,11 +56,15 @@ class MicForegroundService : Service() {
 
         val isStreaming = AtomicBoolean(false)
         val isMuted = AtomicBoolean(false)
+        val isActivityForeground = AtomicBoolean(false)
         val livePeakBits = AtomicInteger(0)
         val connectedPeerName = AtomicReference<String?>(null)
     }
 
     private var bridge: NativeAudioBridge? = null
+    private var mediaSession: MediaSession? = null
+    private var lastBgVolDir = 0
+    private var lastBgVolTimeMs = 0L
     private val btServerRef = AtomicReference<BluetoothServerSocket?>(null)
     private val btSocketRef = AtomicReference<BluetoothSocket?>(null)
     private val tcpSocketRef = AtomicReference<Socket?>(null)
@@ -154,6 +165,7 @@ class MicForegroundService : Service() {
             return
         }
         nativeBridge.nativeSetMuted(isMuted.get())
+        startBackgroundVolumeSession()
 
         workerThread = Thread {
             var backoffMs = 500L
@@ -258,6 +270,74 @@ class MicForegroundService : Service() {
         return result
     }
 
+    private fun startBackgroundVolumeSession() {
+        stopBackgroundVolumeSession()
+        val session = MediaSession(this, "AirMicVolumeSession")
+        val state = PlaybackState.Builder()
+            .setState(PlaybackState.STATE_PLAYING, 0L, 1.0f)
+            .build()
+        session.setPlaybackState(state)
+        session.setPlaybackToRemote(object : VolumeProvider(VOLUME_CONTROL_RELATIVE, 100, 50) {
+            override fun onAdjustVolume(direction: Int) {
+                if (direction == 0 || isActivityForeground.get() || !isStreaming.get()) return
+                val prefs = getSharedPreferences("airmic_prefs", Context.MODE_PRIVATE)
+                if (prefs.getBoolean("ptt_enabled", false)) return
+                val modeName = prefs.getString("vol_mute_mode", VolumeMuteMode.DOUBLE_ANY.name)
+                val mode = runCatching { VolumeMuteMode.valueOf(modeName!!) }
+                    .getOrDefault(VolumeMuteMode.DOUBLE_ANY)
+
+                val now = System.currentTimeMillis()
+                val isDouble = (direction == lastBgVolDir) && (now - lastBgVolTimeMs <= 380L)
+                lastBgVolDir = direction
+                lastBgVolTimeMs = now
+
+                val triggered = when (mode) {
+                    VolumeMuteMode.OFF -> false
+                    VolumeMuteMode.SINGLE_ANY -> true
+                    VolumeMuteMode.DOUBLE_UP -> direction > 0 && isDouble
+                    VolumeMuteMode.DOUBLE_DOWN -> direction < 0 && isDouble
+                    VolumeMuteMode.DOUBLE_ANY -> isDouble
+                }
+                if (triggered) {
+                    lastBgVolTimeMs = 0L
+                    val nextMuted = !isMuted.get()
+                    isMuted.set(nextMuted)
+                    bridge?.nativeSetMuted(nextMuted)
+                    vibrateConfirm()
+                }
+            }
+        })
+        session.isActive = true
+        mediaSession = session
+    }
+
+    private fun stopBackgroundVolumeSession() {
+        runCatching {
+            mediaSession?.isActive = false
+            mediaSession?.release()
+        }
+        mediaSession = null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun vibrateConfirm() {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(VibratorManager::class.java)
+                vm?.defaultVibrator?.vibrate(
+                    VibrationEffect.createOneShot(35, VibrationEffect.DEFAULT_AMPLITUDE)
+                )
+            } else {
+                val v = getSystemService(Vibrator::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    v?.vibrate(VibrationEffect.createOneShot(35, VibrationEffect.DEFAULT_AMPLITUDE))
+                } else {
+                    v?.vibrate(35)
+                }
+            }
+        }
+    }
+
     private fun closeTransportSockets() {
         connectedPeerName.set(null)
         outStreamRef.set(null)
@@ -271,6 +351,7 @@ class MicForegroundService : Service() {
     private fun stopStreaming() {
         isStreaming.set(false)
         livePeakBits.set(0)
+        stopBackgroundVolumeSession()
         bridge?.nativeStop()
         bridge = null
         closeTransportSockets()
