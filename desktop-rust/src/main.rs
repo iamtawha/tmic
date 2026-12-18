@@ -5,7 +5,7 @@ mod protocol;
 mod transport;
 mod ui;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -116,6 +116,7 @@ fn main() {
     dsp_cfg.set_eq_preset(cli.preset.into());
 
     let stats = Arc::new(AudioStats::default());
+    let bt_target_addr = Arc::new(AtomicU64::new(0));
     let shutdown = Arc::new(AtomicBool::new(false));
 
     let sink = match CpalVirtualMicSink::start(
@@ -142,12 +143,21 @@ fn main() {
     );
 
     let bt_stats = Arc::clone(&stats);
+    let bt_addr = Arc::clone(&bt_target_addr);
     let bt_shutdown = Arc::clone(&shutdown);
     let bt_handle = thread::spawn(move || {
-        if let Err(e) = transport::run_multi_transport(prod, bt_stats, bt_shutdown) {
+        if let Err(e) = transport::run_multi_transport(prod, bt_stats, bt_addr, bt_shutdown) {
             eprintln!("[transport] Fatal error: {e}");
         }
     });
+
+    // Auto-select first paired phone if only 1 exists or in headless mode
+    if cli.headless {
+        if let Some(first) = bt_rfcomm::list_paired_bt_devices().first() {
+            println!("[bt] Auto-targeting paired device: {} ({})", first.name, first.mac);
+            bt_target_addr.store(first.addr, Ordering::Relaxed);
+        }
+    }
 
     if cli.headless {
         loop {
@@ -171,6 +181,7 @@ fn main() {
         cli.minimized,
         dsp_cfg,
         stats,
+        bt_target_addr,
         Arc::clone(&shutdown),
     ) {
         eprintln!("[ui] Fatal error: {e}");

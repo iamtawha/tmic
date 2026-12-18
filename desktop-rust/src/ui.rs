@@ -1,6 +1,6 @@
 //! Decoupled minimal dark UI + Windows System Tray + Global Hotkey (Thread 3).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::audio_out::{AudioStats, TransportKind};
+use crate::bt_rfcomm::{self, BtDeviceInfo};
 use crate::dsp::{DspConfig, EqPreset};
 use crate::protocol::DEFAULT_NET_PORT;
 use qrcode::{Color as QrColor, QrCode};
@@ -21,6 +22,7 @@ pub fn run_ui(
     start_minimized: bool,
     dsp_cfg: Arc<DspConfig>,
     stats: Arc<AudioStats>,
+    bt_target_addr: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let menu = Menu::new();
@@ -56,17 +58,20 @@ pub fn run_ui(
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("AirMic")
-            .with_inner_size([380.0, 520.0])
+            .with_inner_size([390.0, 560.0])
             .with_resizable(false)
             .with_visible(!start_minimized),
         ..Default::default()
     };
 
+    let bt_devices = bt_rfcomm::list_paired_bt_devices();
     let app = AirMicApp {
         output_device,
         monitor,
         dsp_cfg,
         stats,
+        bt_target_addr,
+        bt_devices,
         shutdown: Arc::clone(&shutdown),
         visible: !start_minimized,
         should_exit: false,
@@ -93,6 +98,8 @@ struct AirMicApp {
     monitor: bool,
     dsp_cfg: Arc<DspConfig>,
     stats: Arc<AudioStats>,
+    bt_target_addr: Arc<AtomicU64>,
+    bt_devices: Vec<BtDeviceInfo>,
     shutdown: Arc<AtomicBool>,
     visible: bool,
     should_exit: bool,
@@ -304,6 +311,38 @@ impl eframe::App for AirMicApp {
                         }
                     });
                 });
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("BT Phone:");
+                let current_addr = self.bt_target_addr.load(Ordering::Relaxed);
+                let selected_label = if current_addr == 0 {
+                    "Off / Select Phone".to_string()
+                } else {
+                    self.bt_devices
+                        .iter()
+                        .find(|d| d.addr == current_addr)
+                        .map(|d| format!("{} ({})", d.name, d.mac))
+                        .unwrap_or_else(|| "Selected".to_string())
+                };
+                egui::ComboBox::from_id_salt("bt_device_combo")
+                    .selected_text(selected_label)
+                    .width(210.0)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(current_addr == 0, "Off (USB / Wi-Fi only)").clicked() {
+                            self.bt_target_addr.store(0, Ordering::Relaxed);
+                        }
+                        for dev in &self.bt_devices {
+                            let label = format!("{} ({})", dev.name, dev.mac);
+                            if ui.selectable_label(current_addr == dev.addr, label).clicked() {
+                                self.bt_target_addr.store(dev.addr, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                if ui.button("↻").on_hover_text("Refresh paired BT devices").clicked() {
+                    self.bt_devices = bt_rfcomm::list_paired_bt_devices();
+                }
             });
 
             ui.add_space(6.0);

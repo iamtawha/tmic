@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -13,6 +14,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import java.io.OutputStream
 import java.net.DatagramPacket
@@ -50,6 +52,7 @@ class MicForegroundService : Service() {
     }
 
     private var bridge: NativeAudioBridge? = null
+    private val btServerRef = AtomicReference<BluetoothServerSocket?>(null)
     private val btSocketRef = AtomicReference<BluetoothSocket?>(null)
     private val tcpSocketRef = AtomicReference<Socket?>(null)
     private val udpSocketRef = AtomicReference<DatagramSocket?>(null)
@@ -155,11 +158,18 @@ class MicForegroundService : Service() {
                 try {
                     when (mode) {
                         TransportMode.BLUETOOTH -> {
-                            val addr = deviceAddress ?: break
                             val btMgr = getSystemService(BluetoothManager::class.java)
-                            val device = btMgr?.adapter?.getRemoteDevice(addr) ?: break
-                            val sock = device.createRfcommSocketToServiceRecord(AudioProtocol.RFCOMM_UUID)
-                            sock.connect()
+                            val adapter = btMgr?.adapter ?: break
+                            Log.i("AirMicService", "Listening BT RFCOMM UUID=${AudioProtocol.RFCOMM_UUID}")
+                            val server = adapter.listenUsingRfcommWithServiceRecord(
+                                "AirMic",
+                                AudioProtocol.RFCOMM_UUID,
+                            )
+                            btServerRef.set(server)
+                            val sock = server.accept()
+                            Log.i("AirMicService", "Windows PC connected via BT RFCOMM!")
+                            runCatching { server.close() }
+                            btServerRef.set(null)
                             btSocketRef.set(sock)
                             outStreamRef.set(sock.outputStream)
                         }
@@ -188,7 +198,8 @@ class MicForegroundService : Service() {
                     }
                 } catch (_: InterruptedException) {
                     break
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    Log.e("AirMicService", "Transport connect/loop error (${mode.name})", e)
                     closeTransportSockets()
                     if (!isStreaming.get()) break
                     try {
@@ -243,6 +254,7 @@ class MicForegroundService : Service() {
     private fun closeTransportSockets() {
         outStreamRef.set(null)
         udpTargetRef.set(null)
+        runCatching { btServerRef.getAndSet(null)?.close() }
         runCatching { btSocketRef.getAndSet(null)?.close() }
         runCatching { tcpSocketRef.getAndSet(null)?.close() }
         runCatching { udpSocketRef.getAndSet(null)?.close() }

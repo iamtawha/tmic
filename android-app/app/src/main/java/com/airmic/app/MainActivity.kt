@@ -153,7 +153,6 @@ class MainActivity : ComponentActivity() {
             })
             streaming = false
         } else {
-            if (transportMode == TransportMode.BLUETOOTH && selectedDevice == null) return
             val intent = Intent(this, MicForegroundService::class.java).apply {
                 action = MicForegroundService.ACTION_START
                 putExtra(MicForegroundService.EXTRA_TRANSPORT_MODE, transportMode.name)
@@ -250,30 +249,10 @@ private fun AirMicScreen(
             Spacer(Modifier.height(10.dp))
             when (transportMode) {
                 TransportMode.BLUETOOTH -> {
-                    Text("Paired Windows PC", color = Color(0xFF9CA3AF))
-                    Spacer(Modifier.height(6.dp))
-                    LazyColumn(
-                        modifier = Modifier
-                            .height(130.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xFF0A0A0C)),
-                    ) {
-                        items(devices) { dev ->
-                            val isSelected = dev.address == selected?.address
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(if (isSelected) Color(0xFF182234) else Color.Transparent)
-                                    .clickable { onSelect(dev) }
-                                    .padding(12.dp),
-                            ) {
-                                Text(
-                                    text = "${dev.name ?: "Unknown"} (${dev.address})",
-                                    color = if (isSelected) Color.White else Color(0xFF9CA3AF),
-                                )
-                            }
-                        }
-                    }
+                    Text(
+                        "BT Mode: tap Start below, then select this phone in AirMic on Windows (like WO Mic).",
+                        color = Color(0xFF9CA3AF),
+                    )
                 }
                 TransportMode.WIFI_UDP -> {
                     OutlinedTextField(
@@ -363,7 +342,7 @@ private fun AirMicScreen(
 
         Button(
             onClick = onToggleStream,
-            enabled = streaming || transportMode != TransportMode.BLUETOOTH || selected != null,
+            enabled = true,
             colors = ButtonDefaults.buttonColors(
                 containerColor = if (streaming) Color(0xFF374151) else Color(0xFF059669),
             ),

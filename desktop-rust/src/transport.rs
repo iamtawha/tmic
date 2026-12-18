@@ -7,7 +7,7 @@
 
 use std::io::Read;
 use std::net::{TcpListener, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::thread;
@@ -33,16 +33,17 @@ const TRANSPORT_TIMEOUT: Duration = Duration::from_millis(1500);
 pub fn run_multi_transport(
     mut prod: HeapProd<f32>,
     stats: Arc<AudioStats>,
+    bt_target_addr: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let (tx, rx) = mpsc::sync_channel::<(TransportKind, Packet)>(128);
 
-    // 1. Bluetooth Classic RFCOMM
+    // 1. Bluetooth Classic RFCOMM Client (connects to selected paired Android phone)
     let bt_tx = tx.clone();
     let bt_shutdown = Arc::clone(&shutdown);
     thread::spawn(move || {
-        if let Err(e) = bt_rfcomm::run_rfcomm_listener(bt_tx, bt_shutdown) {
-            eprintln!("[bt] Listener error: {e}");
+        if let Err(e) = bt_rfcomm::run_rfcomm_client(bt_target_addr, bt_tx, bt_shutdown) {
+            eprintln!("[bt] Client error: {e}");
         }
     });
 

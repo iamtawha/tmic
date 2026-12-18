@@ -1,25 +1,36 @@
-//! Windows Bluetooth Classic RFCOMM/SPP listener (feeds unified Transport Arbiter).
+//! Windows Bluetooth Classic RFCOMM/SPP client (WO Mic style).
+//!
+//! Android acts as the RFCOMM server (`listenUsingRfcommWithServiceRecord`),
+//! and Windows connects to the selected paired phone using `SOCKADDR_BTH`
+//! with `serviceClassId = RFCOMM_UUID` and `port = 0` (SDP auto-resolve).
 
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use windows::core::{GUID, PWSTR};
-use windows::Win32::Devices::Bluetooth::{AF_BTH, BTHPROTO_RFCOMM, NS_BTH, SOCKADDR_BTH};
+use windows::core::GUID;
+use windows::Win32::Devices::Bluetooth::{
+    BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice, AF_BTH,
+    BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS, BTHPROTO_RFCOMM, SOCKADDR_BTH,
+};
 use windows::Win32::Networking::WinSock::{
-    accept, bind, closesocket, getsockname, listen, recv, setsockopt, socket, WSACleanup,
-    WSAGetLastError, WSASetServiceW, WSAStartup, CSADDR_INFO, RNRSERVICE_DELETE,
-    RNRSERVICE_REGISTER, SEND_RECV_FLAGS, SOCKET, SOCKET_ADDRESS, SOCKET_ERROR, SOL_SOCKET,
-    SO_RCVTIMEO, WINSOCK_SOCKET_TYPE, WSADATA, WSAQUERYSETW,
+    closesocket, connect, recv, setsockopt, socket, WSACleanup, WSAGetLastError, WSAStartup,
+    INVALID_SOCKET, SEND_RECV_FLAGS, SOCKET, SOCKET_ERROR, SOL_SOCKET, SO_RCVTIMEO,
+    WINSOCK_SOCKET_TYPE, WSADATA,
 };
 
 use crate::audio_out::TransportKind;
 use crate::protocol::{Packet, RFCOMM_SERVICE_UUID_STR, StreamDeframer};
 
-const BT_PORT_ANY: u32 = 0xFFFF_FFFF;
+#[derive(Debug, Clone)]
+pub struct BtDeviceInfo {
+    pub name: String,
+    pub addr: u64,
+    pub mac: String,
+}
 
 struct WinsockGuard;
 
@@ -46,7 +57,7 @@ struct SocketGuard(SOCKET);
 
 impl Drop for SocketGuard {
     fn drop(&mut self) {
-        if self.0 != windows::Win32::Networking::WinSock::INVALID_SOCKET {
+        if self.0 != INVALID_SOCKET {
             unsafe {
                 closesocket(self.0);
             }
@@ -64,121 +75,143 @@ fn service_guid() -> GUID {
     )
 }
 
-/// Runs the Bluetooth RFCOMM listener loop, forwarding deframed packets to `tx`.
-pub fn run_rfcomm_listener(
+fn format_bt_addr(addr: u64) -> String {
+    let b = addr.to_be_bytes();
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        b[2], b[3], b[4], b[5], b[6], b[7]
+    )
+}
+
+/// Lists all paired (authenticated/remembered) Bluetooth Classic devices on Windows.
+pub fn list_paired_bt_devices() -> Vec<BtDeviceInfo> {
+    let mut devices = Vec::new();
+    let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
+        dwSize: size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
+        fReturnAuthenticated: true.into(),
+        fReturnRemembered: true.into(),
+        fReturnUnknown: false.into(),
+        fReturnConnected: true.into(),
+        fIssueInquiry: false.into(),
+        cTimeoutMultiplier: 0,
+        ..Default::default()
+    };
+
+    let mut info = BLUETOOTH_DEVICE_INFO {
+        dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+        ..Default::default()
+    };
+
+    let Ok(handle) = (unsafe { BluetoothFindFirstDevice(&params, &mut info) }) else {
+        return devices;
+    };
+
+    loop {
+        let addr = unsafe { info.Address.Anonymous.ullLong };
+        let name_len = info
+            .szName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szName.len());
+        let name = String::from_utf16_lossy(&info.szName[..name_len]);
+        if addr != 0 {
+            devices.push(BtDeviceInfo {
+                name: if name.is_empty() {
+                    "Unknown".to_string()
+                } else {
+                    name
+                },
+                addr,
+                mac: format_bt_addr(addr),
+            });
+        }
+
+        if unsafe { BluetoothFindNextDevice(handle, &mut info) }.is_err() {
+            break;
+        }
+    }
+
+    let _ = unsafe { BluetoothFindDeviceClose(handle) };
+    devices
+}
+
+/// Runs the Bluetooth RFCOMM client loop, connecting to `target_addr` whenever non-zero.
+pub fn run_rfcomm_client(
+    target_addr: Arc<AtomicU64>,
     tx: SyncSender<(TransportKind, Packet)>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let _wsa = WinsockGuard::init()?;
-    let mut backoff_ms = 250_u64;
     let mut deframer = StreamDeframer::new();
     let mut recv_buf = [0_u8; 4096];
 
     while !shutdown.load(Ordering::Relaxed) {
-        match accept_and_forward(&tx, &shutdown, &mut deframer, &mut recv_buf) {
-            Ok(()) => backoff_ms = 250,
+        let addr = target_addr.load(Ordering::Relaxed);
+        if addr == 0 {
+            thread::sleep(Duration::from_millis(300));
+            continue;
+        }
+
+        match connect_and_stream(addr, &target_addr, &tx, &shutdown, &mut deframer, &mut recv_buf) {
+            Ok(()) => {}
             Err(err) => {
                 eprintln!("[bt] {err}");
-                if !shutdown.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(backoff_ms));
-                    backoff_ms = (backoff_ms * 2).min(2000);
-                }
+                thread::sleep(Duration::from_millis(1200));
             }
         }
     }
     Ok(())
 }
 
-fn accept_and_forward(
+fn connect_and_stream(
+    addr: u64,
+    target_addr: &AtomicU64,
     tx: &SyncSender<(TransportKind, Packet)>,
-    shutdown: &Arc<AtomicBool>,
+    shutdown: &AtomicBool,
     deframer: &mut StreamDeframer,
     recv_buf: &mut [u8],
 ) -> Result<(), String> {
-    let raw_listen = unsafe {
+    let raw_sock = unsafe {
         socket(AF_BTH as i32, WINSOCK_SOCKET_TYPE(1), BTHPROTO_RFCOMM as i32)
     }
     .map_err(|e| format!("socket(AF_BTH) failed: {e}"))?;
-    let listen_sock = SocketGuard(raw_listen);
+    let sock = SocketGuard(raw_sock);
 
     let timeout_ms: i32 = 1000;
     let timeout_bytes = timeout_ms.to_ne_bytes();
     unsafe {
-        setsockopt(
-            listen_sock.0,
-            SOL_SOCKET,
-            SO_RCVTIMEO,
-            Some(&timeout_bytes),
-        );
+        setsockopt(sock.0, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout_bytes));
     }
 
-    let bind_addr = SOCKADDR_BTH {
+    let remote_addr = SOCKADDR_BTH {
         addressFamily: AF_BTH,
-        btAddr: 0,
-        serviceClassId: GUID::zeroed(),
-        port: BT_PORT_ANY,
+        btAddr: addr,
+        serviceClassId: service_guid(),
+        port: 0, // SDP lookup using serviceClassId
     };
 
     let rc = unsafe {
-        bind(
-            listen_sock.0,
-            (&raw const bind_addr).cast(),
+        connect(
+            sock.0,
+            (&raw const remote_addr).cast(),
             size_of::<SOCKADDR_BTH>() as i32,
         )
     };
     if rc == SOCKET_ERROR {
         let err = unsafe { WSAGetLastError().0 };
-        return Err(format!("bind(AF_BTH) failed: WSA error {err}"));
+        return Err(format!(
+            "BT connect to {} waiting/failed (WSA {err})",
+            format_bt_addr(addr)
+        ));
     }
 
-    let mut local_addr = SOCKADDR_BTH::default();
-    let mut addr_len = size_of::<SOCKADDR_BTH>() as i32;
-    let rc = unsafe { getsockname(listen_sock.0, (&raw mut local_addr).cast(), &mut addr_len) };
-    if rc == SOCKET_ERROR {
-        let err = unsafe { WSAGetLastError().0 };
-        return Err(format!("getsockname failed: WSA error {err}"));
-    }
-
-    if unsafe { listen(listen_sock.0, 1) } == SOCKET_ERROR {
-        let err = unsafe { WSAGetLastError().0 };
-        return Err(format!("listen failed: WSA error {err}"));
-    }
-
-    let _sdp = register_sdp_service(&mut local_addr)?;
-    let port = local_addr.port;
-    println!("[bt] RFCOMM listening on channel {port} (UUID: {RFCOMM_SERVICE_UUID_STR})");
-
-    let client_sock = loop {
-        if shutdown.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        match unsafe { accept(listen_sock.0, None, None) } {
-            Ok(client) => break SocketGuard(client),
-            Err(_) => {
-                let err = unsafe { WSAGetLastError().0 };
-                if err != 10060 {
-                    return Err(format!("accept failed: WSA error {err}"));
-                }
-            }
-        }
-    };
-
-    unsafe {
-        setsockopt(
-            client_sock.0,
-            SOL_SOCKET,
-            SO_RCVTIMEO,
-            Some(&timeout_bytes),
-        );
-    }
-
-    println!("[bt] Android client connected.");
+    println!("[bt] Connected to phone {} via RFCOMM!", format_bt_addr(addr));
     deframer.reset();
 
-    while !shutdown.load(Ordering::Relaxed) {
-        let n = unsafe { recv(client_sock.0, recv_buf, SEND_RECV_FLAGS(0)) };
+    while !shutdown.load(Ordering::Relaxed) && target_addr.load(Ordering::Relaxed) == addr {
+        let n = unsafe { recv(sock.0, recv_buf, SEND_RECV_FLAGS(0)) };
         if n == 0 {
-            println!("[bt] Client disconnected.");
+            println!("[bt] Phone disconnected.");
             return Ok(());
         }
         if n < 0 {
@@ -195,78 +228,5 @@ fn accept_and_forward(
         }
     }
 
-    Ok(())
-}
-
-struct SdpGuard {
-    guid: GUID,
-    addr: SOCKADDR_BTH,
-    name_utf16: Vec<u16>,
-    comment_utf16: Vec<u16>,
-}
-
-impl Drop for SdpGuard {
-    fn drop(&mut self) {
-        let _ = set_sdp_service(
-            &mut self.guid,
-            &mut self.addr,
-            &mut self.name_utf16,
-            &mut self.comment_utf16,
-            RNRSERVICE_DELETE,
-        );
-    }
-}
-
-fn register_sdp_service(addr: &mut SOCKADDR_BTH) -> Result<SdpGuard, String> {
-    let mut guard = SdpGuard {
-        guid: service_guid(),
-        addr: *addr,
-        name_utf16: "AirMic Audio Stream\0".encode_utf16().collect(),
-        comment_utf16: "AirMic Opus RFCOMM Stream\0".encode_utf16().collect(),
-    };
-    set_sdp_service(
-        &mut guard.guid,
-        &mut guard.addr,
-        &mut guard.name_utf16,
-        &mut guard.comment_utf16,
-        RNRSERVICE_REGISTER,
-    )?;
-    Ok(guard)
-}
-
-fn set_sdp_service(
-    guid: &mut GUID,
-    addr: &mut SOCKADDR_BTH,
-    name_utf16: &mut [u16],
-    comment_utf16: &mut [u16],
-    op: windows::Win32::Networking::WinSock::WSAESETSERVICEOP,
-) -> Result<(), String> {
-    let mut csaddr = CSADDR_INFO {
-        LocalAddr: SOCKET_ADDRESS {
-            lpSockaddr: (addr as *mut SOCKADDR_BTH).cast(),
-            iSockaddrLength: size_of::<SOCKADDR_BTH>() as i32,
-        },
-        RemoteAddr: SOCKET_ADDRESS::default(),
-        iSocketType: 1,
-        iProtocol: BTHPROTO_RFCOMM as i32,
-    };
-
-    let qs = WSAQUERYSETW {
-        dwSize: size_of::<WSAQUERYSETW>() as u32,
-        lpszServiceInstanceName: PWSTR(name_utf16.as_mut_ptr()),
-        lpServiceClassId: guid,
-        dwNameSpace: NS_BTH,
-        lpszComment: PWSTR(comment_utf16.as_mut_ptr()),
-        dwNumberOfCsAddrs: 1,
-        lpcsaBuffer: &mut csaddr,
-        lpBlob: std::ptr::null_mut(),
-        ..Default::default()
-    };
-
-    let rc = unsafe { WSASetServiceW(&qs, op, 0) };
-    if rc == SOCKET_ERROR {
-        let err = unsafe { WSAGetLastError().0 };
-        return Err(format!("WSASetServiceW failed: WSA error {err}"));
-    }
     Ok(())
 }
