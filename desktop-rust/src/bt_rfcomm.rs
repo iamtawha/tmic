@@ -214,12 +214,14 @@ fn accept_and_stream(
     }
 
     println!("[bt] Android client connected.");
+    stats.connected.store(true, Ordering::Relaxed);
     deframer.reset();
 
     while !shutdown.load(Ordering::Relaxed) {
         let n = unsafe { recv(client_sock.0, recv_buf, SEND_RECV_FLAGS(0)) };
         if n == 0 {
             println!("[bt] Client disconnected.");
+            stats.connected.store(false, Ordering::Relaxed);
             return Ok(());
         }
         if n < 0 {
@@ -227,6 +229,7 @@ fn accept_and_stream(
             if err == 10060 {
                 continue;
             }
+            stats.connected.store(false, Ordering::Relaxed);
             return Err(format!("recv failed: WSA error {err}"));
         }
 

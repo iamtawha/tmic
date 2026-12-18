@@ -10,6 +10,9 @@ ringbuf = "0.4"
 audiopus = "0.3.0-rc.0"
 nnnoiseless = "0.5"
 clap = { version = "4.5", features = ["derive"] }
+eframe = "0.31"
+tray-icon = "0.19"
+global-hotkey = "0.6"
 
 [dependencies.windows]
 version = "0.58"

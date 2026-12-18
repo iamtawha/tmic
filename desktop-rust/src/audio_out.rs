@@ -5,7 +5,7 @@
 //! - NO Mutex/RwLock/blocking calls in the audio callback.
 //! - NO `.unwrap()`, `.expect()`, or `panic!()` in the audio callback.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -22,6 +22,8 @@ const JITTER_PRIME_SAMPLES: usize = FRAME_SAMPLES_10MS * 2;
 /// Lock-free telemetry shared between Thread 2 (Audio) and Thread 1/3 (CLI/UI).
 #[derive(Debug, Default)]
 pub struct AudioStats {
+    /// Whether an Android client is currently connected via RFCOMM.
+    pub connected: AtomicBool,
     /// Peak amplitude in `[0.0, 1.0]` stored as `f32::to_bits()`.
     pub peak_bits: AtomicU32,
     /// Total output frames where the ring buffer underrun.
@@ -141,6 +143,9 @@ impl RealtimeAudioState {
             }
 
             self.dsp.process_block_480(&mut self.block_480, &self.dsp_cfg);
+            if self.dsp_cfg.muted.load(Ordering::Relaxed) {
+                self.block_480.fill(0.0);
+            }
             if let Some(mon) = self.monitor_prod.as_mut() {
                 let _ = mon.push_slice(&self.block_480);
             }

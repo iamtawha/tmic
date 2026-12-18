@@ -49,6 +49,7 @@ impl EqPreset {
 /// Lock-free DSP configuration shared between Thread 3 (CLI/UI) and Thread 2 (Audio).
 #[derive(Debug)]
 pub struct DspConfig {
+    pub muted: AtomicBool,
     pub bypass: AtomicBool,
     pub gate_enabled: AtomicBool,
     pub gate_threshold_db_bits: AtomicU32,
@@ -61,6 +62,7 @@ pub struct DspConfig {
 impl Default for DspConfig {
     fn default() -> Self {
         Self {
+            muted: AtomicBool::new(false),
             bypass: AtomicBool::new(false),
             gate_enabled: AtomicBool::new(true),
             gate_threshold_db_bits: AtomicU32::new((-48.0_f32).to_bits()),

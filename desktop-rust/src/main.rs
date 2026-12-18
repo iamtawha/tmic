@@ -2,6 +2,7 @@ mod audio_out;
 mod bt_rfcomm;
 mod dsp;
 mod protocol;
+mod ui;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -73,6 +74,14 @@ struct Cli {
     /// Bypass all DSP stages (raw Opus PCM output).
     #[arg(long)]
     bypass_dsp: bool,
+
+    /// Start minimized in Windows System Tray.
+    #[arg(long)]
+    minimized: bool,
+
+    /// Run in headless CLI mode without UI/Tray.
+    #[arg(long)]
+    headless: bool,
 }
 
 fn main() {
@@ -139,21 +148,33 @@ fn main() {
         }
     });
 
-    loop {
-        thread::sleep(Duration::from_secs(2));
-        if shutdown.load(Ordering::Relaxed) {
-            break;
+    if cli.headless {
+        loop {
+            thread::sleep(Duration::from_secs(2));
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            let pkts = stats.packets_rx.load(Ordering::Relaxed);
+            let peak = stats.load_peak();
+            let jitter_ms = stats.jitter_ms.load(Ordering::Relaxed);
+            let underruns = stats.underruns.load(Ordering::Relaxed);
+            if pkts > 0 {
+                println!(
+                    "[stats] rx_packets={pkts} peak={peak:.3} jitter_buf={jitter_ms}ms underruns={underruns}"
+                );
+            }
         }
-        let pkts = stats.packets_rx.load(Ordering::Relaxed);
-        let peak = stats.load_peak();
-        let jitter_ms = stats.jitter_ms.load(Ordering::Relaxed);
-        let underruns = stats.underruns.load(Ordering::Relaxed);
-        if pkts > 0 {
-            println!(
-                "[stats] rx_packets={pkts} peak={peak:.3} jitter_buf={jitter_ms}ms underruns={underruns}"
-            );
-        }
+    } else if let Err(e) = ui::run_ui(
+        sink.device_name().to_string(),
+        cli.monitor,
+        cli.minimized,
+        dsp_cfg,
+        stats,
+        Arc::clone(&shutdown),
+    ) {
+        eprintln!("[ui] Fatal error: {e}");
     }
 
+    shutdown.store(true, Ordering::Relaxed);
     let _ = bt_handle.join();
 }
