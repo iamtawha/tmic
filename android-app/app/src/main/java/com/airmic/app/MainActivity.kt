@@ -1,9 +1,6 @@
 package com.airmic.app
 
 import android.Manifest
-import android.annotation.SuppressLint
-import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -12,6 +9,7 @@ import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -25,17 +23,19 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -49,13 +49,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 
 class MainActivity : ComponentActivity() {
 
-    private var pairedDevices by mutableStateOf<List<BluetoothDevice>>(emptyList())
-    private var selectedDevice by mutableStateOf<BluetoothDevice?>(null)
     private var transportMode by mutableStateOf(TransportMode.BLUETOOTH)
     private var hostIp by mutableStateOf("")
     private var streaming by mutableStateOf(MicForegroundService.isStreaming.get())
@@ -64,31 +64,26 @@ class MainActivity : ComponentActivity() {
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) {
-        loadPairedDevices()
-    }
+    ) {}
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         requestRequiredPermissions()
-        loadPairedDevices()
 
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
                     background = Color.Black,
-                    surface = Color(0xFF0B0B0E),
+                    surface = Color(0xFF0D1017),
                 )
             ) {
                 AirMicScreen(
-                    devices = pairedDevices,
-                    selected = selectedDevice,
                     transportMode = transportMode,
                     hostIp = hostIp,
                     streaming = streaming,
                     muted = muted,
                     pushToTalk = pushToTalk,
-                    onSelect = { selectedDevice = it },
                     onSelectTransport = { transportMode = it },
                     onHostIpChange = { hostIp = it },
                     onToggleStream = { toggleStreaming() },
@@ -131,21 +126,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun loadPairedDevices() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            return
-        }
-        val btMgr = getSystemService(BluetoothManager::class.java)
-        pairedDevices = btMgr?.adapter?.bondedDevices?.toList().orEmpty()
-        if (selectedDevice == null) {
-            selectedDevice = pairedDevices.firstOrNull()
-        }
-    }
-
     private fun toggleStreaming() {
         if (streaming) {
             startService(Intent(this, MicForegroundService::class.java).apply {
@@ -156,7 +136,6 @@ class MainActivity : ComponentActivity() {
             val intent = Intent(this, MicForegroundService::class.java).apply {
                 action = MicForegroundService.ACTION_START
                 putExtra(MicForegroundService.EXTRA_TRANSPORT_MODE, transportMode.name)
-                putExtra(MicForegroundService.EXTRA_DEVICE_ADDRESS, selectedDevice?.address)
                 putExtra(MicForegroundService.EXTRA_HOST_IP, hostIp)
             }
             ContextCompat.startForegroundService(this, intent)
@@ -179,17 +158,13 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@SuppressLint("MissingPermission")
 @Composable
 private fun AirMicScreen(
-    devices: List<BluetoothDevice>,
-    selected: BluetoothDevice?,
     transportMode: TransportMode,
     hostIp: String,
     streaming: Boolean,
     muted: Boolean,
     pushToTalk: Boolean,
-    onSelect: (BluetoothDevice) -> Unit,
     onSelectTransport: (TransportMode) -> Unit,
     onHostIpChange: (String) -> Unit,
     onToggleStream: () -> Unit,
@@ -197,103 +172,168 @@ private fun AirMicScreen(
     onTogglePtt: (Boolean) -> Unit,
 ) {
     val view = LocalView.current
+    val cardBg = Color(0xFF0D1017)
+    val cardBorder = Color(0xFF1E2433)
+    val emerald = Color(0xFF10B981)
+    val crimson = Color(0xFFEF4444)
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .padding(20.dp),
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
+        // Top Header + Transport Card
         Column {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    "AirMic",
-                    color = Color.White,
-                    style = MaterialTheme.typography.headlineMedium,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = if (streaming) "STREAMING" else "IDLE",
-                    color = if (streaming) Color(0xFF10B981) else Color(0xFF6B7280),
-                    fontWeight = FontWeight.SemiBold,
-                )
+                Column {
+                    Text(
+                        "AirMic",
+                        color = Color.White,
+                        fontSize = 26.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        "48 kHz Opus · Low Latency",
+                        color = Color(0xFF64748B),
+                        fontSize = 12.sp,
+                    )
+                }
+
+                val pillColor = if (streaming) emerald else Color(0xFF64748B)
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(pillColor.copy(alpha = 0.14f))
+                        .border(1.dp, pillColor.copy(alpha = 0.45f), RoundedCornerShape(20.dp))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = if (streaming) "● LIVE · ${transportMode.name}" else "● STANDBY",
+                        color = pillColor,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
 
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(18.dp))
+
+            // Segmented Transport Picker
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(cardBg)
+                    .border(1.dp, cardBorder, RoundedCornerShape(14.dp))
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 listOf(
-                    TransportMode.BLUETOOTH to "BT",
+                    TransportMode.BLUETOOTH to "Bluetooth",
                     TransportMode.WIFI_UDP to "Wi-Fi",
                     TransportMode.USB_TCP to "USB",
                 ).forEach { (mode, label) ->
                     val active = transportMode == mode
-                    Button(
-                        onClick = { if (!streaming) onSelectTransport(mode) },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (active) Color(0xFF1D4ED8) else Color(0xFF111827),
-                        ),
-                        modifier = Modifier.weight(1f),
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (active) Color(0xFF1D4ED8) else Color.Transparent)
+                            .clickable(enabled = !streaming) { onSelectTransport(mode) }
+                            .padding(vertical = 10.dp),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Text(label, color = Color.White)
+                        Text(
+                            text = label,
+                            color = if (active) Color.White else Color(0xFF94A3B8),
+                            fontSize = 13.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                        )
                     }
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
-            when (transportMode) {
-                TransportMode.BLUETOOTH -> {
-                    Text(
-                        "BT Mode: tap Start below, then select this phone in AirMic on Windows (like WO Mic).",
-                        color = Color(0xFF9CA3AF),
-                    )
-                }
-                TransportMode.WIFI_UDP -> {
-                    OutlinedTextField(
-                        value = hostIp,
-                        onValueChange = onHostIpChange,
-                        label = { Text("PC IP (blank = Auto mDNS)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                TransportMode.USB_TCP -> {
-                    Text(
-                        "USB Mode: run 'adb reverse tcp:48110 tcp:48110' on PC",
-                        color = Color(0xFF9CA3AF),
-                    )
+            Spacer(Modifier.height(12.dp))
+
+            // Contextual Transport Info Card
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(cardBg)
+                    .border(1.dp, cardBorder, RoundedCornerShape(14.dp))
+                    .padding(14.dp),
+            ) {
+                when (transportMode) {
+                    TransportMode.BLUETOOTH -> {
+                        Text(
+                            "Tap Start Stream below, then select this phone in AirMic on Windows.",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                        )
+                    }
+                    TransportMode.WIFI_UDP -> {
+                        OutlinedTextField(
+                            value = hostIp,
+                            onValueChange = onHostIpChange,
+                            enabled = !streaming,
+                            label = { Text("PC IP (leave blank for Auto mDNS)") },
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = Color(0xFF3B82F6),
+                                unfocusedBorderColor = cardBorder,
+                                focusedTextColor = Color.White,
+                                unfocusedTextColor = Color.White,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    TransportMode.USB_TCP -> {
+                        Text(
+                            "USB ADB Mode: run 'adb reverse tcp:48110 tcp:48110' on PC.",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                        )
+                    }
                 }
             }
         }
 
-        // Large central Mute / Push-to-Talk button
+        // Centerpiece Mute / Push-to-Talk Pad
         Column(
             modifier = Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             val circleColor = when {
-                !streaming -> Color(0xFF111827)
-                muted -> Color(0xFF7F1D1D)
-                else -> Color(0xFF065F46)
+                !streaming -> Color(0xFF0D1017)
+                muted -> Color(0xFF450A0A)
+                else -> Color(0xFF064E3B)
             }
-            val borderColor = when {
-                !streaming -> Color(0xFF374151)
-                muted -> Color(0xFFEF4444)
-                else -> Color(0xFF10B981)
+            val ringColor = when {
+                !streaming -> Color(0xFF1E293B)
+                muted -> crimson
+                else -> emerald
             }
 
             Box(
                 modifier = Modifier
-                    .size(168.dp)
+                    .size(184.dp)
+                    .clip(CircleShape)
+                    .background(ringColor.copy(alpha = 0.12f))
+                    .padding(10.dp)
                     .clip(CircleShape)
                     .background(circleColor)
-                    .border(3.dp, borderColor, CircleShape)
+                    .border(2.5.dp, ringColor, CircleShape)
                     .pointerInput(streaming, pushToTalk, muted) {
                         if (!streaming) return@pointerInput
                         if (pushToTalk) {
@@ -317,44 +357,72 @@ private fun AirMicScreen(
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = when {
-                        !streaming -> "OFFLINE"
-                        pushToTalk && muted -> "HOLD TO TALK"
-                        muted -> "MUTED"
-                        else -> "LIVE"
-                    },
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                )
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = when {
+                            !streaming -> "OFFLINE"
+                            pushToTalk && muted -> "HOLD"
+                            muted -> "MUTED"
+                            else -> "LIVE"
+                        },
+                        color = Color.White,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = when {
+                            !streaming -> "Ready"
+                            pushToTalk -> "Push-to-Talk"
+                            else -> "Tap or Vol +/-"
+                        },
+                        color = ringColor,
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.Center,
+                    )
+                }
             }
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(18.dp))
+
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(cardBg)
+                    .border(1.dp, cardBorder, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Push-to-Talk Mode", color = Color(0xFFD1D5DB))
-                Switch(checked = pushToTalk, onCheckedChange = onTogglePtt)
+                Column {
+                    Text("Push-to-Talk", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text("Hold pad to unmute", color = Color(0xFF64748B), fontSize = 11.sp)
+                }
+                Switch(
+                    checked = pushToTalk,
+                    onCheckedChange = onTogglePtt,
+                    colors = SwitchDefaults.colors(checkedTrackColor = emerald),
+                )
             }
         }
 
+        // Bottom Primary Action Button
         Button(
             onClick = onToggleStream,
-            enabled = true,
             colors = ButtonDefaults.buttonColors(
-                containerColor = if (streaming) Color(0xFF374151) else Color(0xFF059669),
+                containerColor = if (streaming) Color(0xFF1E293B) else emerald,
             ),
-            shape = RoundedCornerShape(12.dp),
+            shape = RoundedCornerShape(14.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .height(54.dp),
         ) {
             Text(
-                text = if (streaming) "Disconnect" else "Connect (${transportMode.name})",
-                color = Color.White,
-                fontWeight = FontWeight.SemiBold,
+                text = if (streaming) "Stop Stream" else "Start Stream",
+                color = if (streaming) Color.White else Color.Black,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
             )
         }
     }
