@@ -269,40 +269,47 @@ impl eframe::App for AirMicUiApp {
                         });
                     });
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        let current_addr = self.snap.bt_addr;
-                        let selected_label = if current_addr == 0 {
-                            "Off (USB / Wi-Fi only)".to_string()
-                        } else {
-                            self.bt_devices
-                                .iter()
-                                .find(|d| d.addr == current_addr)
-                                .map(|d| format!("{} ({})", d.name, d.mac))
-                                .unwrap_or_else(|| format!("Device #{current_addr}"))
-                        };
-                        let mut picked_addr = current_addr;
-                        egui::ComboBox::from_id_salt("bt_device_combo")
-                            .selected_text(selected_label)
-                            .width(ui.available_width() - 38.0)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut picked_addr, 0_u64, "Off (USB / Wi-Fi only)");
-                                for dev in &self.bt_devices {
-                                    let label = format!("{} ({})", dev.name, dev.mac);
-                                    ui.selectable_value(&mut picked_addr, dev.addr, label);
-                                }
-                            });
-                        if picked_addr != current_addr {
-                            self.snap.bt_addr = picked_addr;
-                            self.send_cmd(&format!("BT_ADDR {picked_addr}"));
+                    let current_addr = self.snap.bt_addr;
+                    let mut picked_addr = current_addr;
+                    ui.horizontal_wrapped(|ui| {
+                        let off_btn = egui::Button::new(
+                            RichText::new("Off")
+                                .size(11.5)
+                                .color(if current_addr == 0 { Color32::WHITE } else { TEXT_MUTED }),
+                        )
+                        .fill(if current_addr == 0 { ACCENT_BLUE } else { BG_CANVAS })
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add(off_btn).clicked() {
+                            picked_addr = 0;
                         }
+
+                        for dev in &self.bt_devices {
+                            let active = current_addr == dev.addr;
+                            let btn = egui::Button::new(
+                                RichText::new(&dev.name)
+                                    .size(11.5)
+                                    .color(if active { Color32::WHITE } else { TEXT_MUTED }),
+                            )
+                            .fill(if active { ACCENT_GREEN.gamma_multiply(0.45) } else { BG_CANVAS })
+                            .stroke(Stroke::new(1.0_f32, if active { ACCENT_GREEN } else { BORDER_SUBTLE }))
+                            .corner_radius(CornerRadius::same(6));
+                            if ui.add(btn).on_hover_text(&dev.mac).clicked() {
+                                picked_addr = dev.addr;
+                            }
+                        }
+
                         if ui
-                            .add_sized([28.0, 24.0], egui::Button::new("↻"))
+                            .add_sized([26.0, 22.0], egui::Button::new("↻"))
                             .on_hover_text("Refresh paired Bluetooth devices")
                             .clicked()
                         {
                             self.bt_devices = bt_rfcomm::list_paired_bt_devices();
                         }
                     });
+                    if picked_addr != current_addr {
+                        self.snap.bt_addr = picked_addr;
+                        self.send_cmd(&format!("BT_ADDR {picked_addr}"));
+                    }
                 });
 
                 ui.add_space(8.0);
