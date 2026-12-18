@@ -363,20 +363,8 @@ impl eframe::App for AirMicApp {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             let mut denoise_on = self.dsp_cfg.denoise_enabled.load(Ordering::Relaxed);
-                            if toggle_row(ui, "AI Denoise", &mut denoise_on) {
+                            if toggle_row(ui, "AI Denoise (RNNoise)", &mut denoise_on) {
                                 self.dsp_cfg.denoise_enabled.store(denoise_on, Ordering::Relaxed);
-                            }
-                            let mut mix_pct = self.dsp_cfg.denoise_mix() * 100.0;
-                            if ui
-                                .add_enabled(
-                                    denoise_on,
-                                    egui::Slider::new(&mut mix_pct, 0.0..=100.0)
-                                        .suffix("%")
-                                        .step_by(5.0),
-                                )
-                                .changed()
-                            {
-                                self.dsp_cfg.set_denoise_mix(mix_pct / 100.0);
                             }
                         });
 

@@ -41,9 +41,9 @@ impl EqPreset {
     pub const fn gains_db(self) -> (f32, f32, f32) {
         match self {
             Self::Neutral => (0.0, 0.0, 0.0),
-            Self::MeetingClarity => (-1.5, 2.5, 1.5),
-            Self::PodcastWarmth => (2.5, 1.0, 1.0),
-            Self::DiscordClean => (-1.0, 2.0, 0.5),
+            Self::MeetingClarity => (-2.0, 3.0, 2.0),
+            Self::PodcastWarmth => (2.0, 1.5, 1.5),
+            Self::DiscordClean => (-2.0, 3.0, 1.5),
         }
     }
 }
@@ -58,7 +58,6 @@ pub struct DspConfig {
     pub gate_enabled: AtomicBool,
     pub gate_threshold_db_bits: AtomicU32,
     pub denoise_enabled: AtomicBool,
-    pub denoise_mix_bits: AtomicU32,
     pub agc_enabled: AtomicBool,
     pub eq_enabled: AtomicBool,
     pub eq_preset: AtomicU8,
@@ -79,7 +78,6 @@ impl Default for DspConfig {
             gate_enabled: AtomicBool::new(true),
             gate_threshold_db_bits: AtomicU32::new((-46.0_f32).to_bits()),
             denoise_enabled: AtomicBool::new(true),
-            denoise_mix_bits: AtomicU32::new((0.85_f32).to_bits()),
             agc_enabled: AtomicBool::new(true),
             eq_enabled: AtomicBool::new(true),
             eq_preset: AtomicU8::new(EqPreset::DiscordClean as u8),
@@ -108,15 +106,6 @@ impl DspConfig {
     pub fn set_gate_threshold_db(&self, db: f32) {
         self.gate_threshold_db_bits
             .store(db.clamp(-80.0, -10.0).to_bits(), Ordering::Relaxed);
-    }
-
-    pub fn denoise_mix(&self) -> f32 {
-        f32::from_bits(self.denoise_mix_bits.load(Ordering::Relaxed))
-    }
-
-    pub fn set_denoise_mix(&self, mix: f32) {
-        self.denoise_mix_bits
-            .store(mix.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
     pub fn eq_preset(&self) -> EqPreset {
@@ -466,7 +455,7 @@ impl DspProcessor {
         // 2. 80 Hz High-Pass Filter (cleans sub-bass rumble before RNNoise/Gate)
         self.eq.process_hpf_only(block);
 
-        // 3. AI Noise Cancellation (nnnoiseless) + Wet/Dry Mix
+        // 3. AI Noise Cancellation (nnnoiseless) — 100% wet to avoid STFT/dry comb-filtering echo
         let vad_prob = if cfg.denoise_enabled.load(Ordering::Relaxed) {
             for (dst, &src) in self.rnnoise_in.iter_mut().zip(block.iter()) {
                 *dst = src * RNNOISE_SCALE;
@@ -474,11 +463,8 @@ impl DspProcessor {
             let vad = self
                 .denoise
                 .process_frame(&mut self.rnnoise_out, &self.rnnoise_in);
-            let mix = cfg.denoise_mix();
-            let dry_mix = 1.0 - mix;
             for (dst, &wet_raw) in block.iter_mut().zip(self.rnnoise_out.iter()) {
-                let wet = wet_raw * INV_RNNOISE_SCALE;
-                *dst = (wet * mix + *dst * dry_mix).clamp(-1.0, 1.0);
+                *dst = (wet_raw * INV_RNNOISE_SCALE).clamp(-1.0, 1.0);
             }
             cfg.vad_active.store(vad >= 0.40, Ordering::Relaxed);
             Some(vad)

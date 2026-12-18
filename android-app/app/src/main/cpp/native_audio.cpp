@@ -57,9 +57,9 @@ public:
         opus_encoder_ctl(encoder_, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
         opus_encoder_ctl(encoder_, OPUS_SET_COMPLEXITY(10));
 
-        // Prefer Unprocessed so Android OS doesn't double-process/mangle mic before Windows DSP
+        // Prefer VoiceCommunication for hardware AEC + primary mic beamforming (prevents room/speaker echo)
         const oboe::InputPreset presets[] = {
-            oboe::InputPreset::Unprocessed,
+            oboe::InputPreset::VoiceCommunication,
             oboe::InputPreset::VoiceRecognition,
             oboe::InputPreset::Generic,
         };
