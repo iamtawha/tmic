@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothServerSocket
@@ -22,6 +23,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
+import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import java.io.OutputStream
 import java.net.DatagramPacket
@@ -46,6 +48,7 @@ class MicForegroundService : Service() {
         const val ACTION_START = "com.airmic.app.START"
         const val ACTION_STOP = "com.airmic.app.STOP"
         const val ACTION_SET_MUTE = "com.airmic.app.SET_MUTE"
+        const val ACTION_TOGGLE_MUTE = "com.airmic.app.TOGGLE_MUTE"
         const val EXTRA_TRANSPORT_MODE = "transport_mode"
         const val EXTRA_DEVICE_ADDRESS = "device_address"
         const val EXTRA_HOST_IP = "host_ip"
@@ -63,6 +66,7 @@ class MicForegroundService : Service() {
 
     private var bridge: NativeAudioBridge? = null
     private var mediaSession: MediaSession? = null
+    private var activeMode: TransportMode = TransportMode.BLUETOOTH
     private var lastBgVolDir = 0
     private var lastBgVolTimeMs = 0L
     private val btServerRef = AtomicReference<BluetoothServerSocket?>(null)
@@ -88,11 +92,21 @@ class MicForegroundService : Service() {
                 val muted = intent.getBooleanExtra(EXTRA_MUTED, !isMuted.get())
                 isMuted.set(muted)
                 bridge?.nativeSetMuted(muted)
+                updateNotification()
+                return START_STICKY
+            }
+            ACTION_TOGGLE_MUTE -> {
+                val muted = !isMuted.get()
+                isMuted.set(muted)
+                bridge?.nativeSetMuted(muted)
+                vibrateConfirm()
+                updateNotification()
                 return START_STICKY
             }
             ACTION_START -> {
                 val modeName = intent.getStringExtra(EXTRA_TRANSPORT_MODE) ?: TransportMode.BLUETOOTH.name
                 val mode = runCatching { TransportMode.valueOf(modeName) }.getOrDefault(TransportMode.BLUETOOTH)
+                activeMode = mode
                 val address = intent.getStringExtra(EXTRA_DEVICE_ADDRESS)
                 val hostIp = intent.getStringExtra(EXTRA_HOST_IP)
                 startForegroundWithNotification(mode)
@@ -100,6 +114,58 @@ class MicForegroundService : Service() {
             }
         }
         return START_STICKY
+    }
+
+    private fun buildNotification(mode: TransportMode): Notification {
+        val muted = isMuted.get()
+        val peer = connectedPeerName.get()
+        val titleText = if (peer != null) "AirMic · $peer" else "AirMic · ${mode.name}"
+        val statusText = if (muted) "● MUTED" else "● LIVE"
+        val statusColor = if (muted) 0xFFEF4444.toInt() else 0xFF10B981.toInt()
+
+        val muteIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, MicForegroundService::class.java).apply { action = ACTION_TOGGLE_MUTE },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, MicForegroundService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val openIntent = PendingIntent.getActivity(
+            this,
+            3,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val customView = RemoteViews(packageName, R.layout.notification_airmic).apply {
+            setTextViewText(R.id.notif_title, titleText)
+            setTextViewText(R.id.notif_status, statusText)
+            setTextColor(R.id.notif_status, statusColor)
+            setTextViewText(R.id.btn_notif_mute, if (muted) "UNMUTE" else "MUTE")
+            setOnClickPendingIntent(R.id.btn_notif_mute, muteIntent)
+            setOnClickPendingIntent(R.id.btn_notif_disconnect, stopIntent)
+        }
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentIntent(openIntent)
+            .setCustomContentView(customView)
+            .setCustomBigContentView(customView)
+            .setStyle(NotificationCompat.DecoratedCustomViewStyle())
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .build()
+    }
+
+    private fun updateNotification() {
+        if (!isStreaming.get()) return
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIF_ID, buildNotification(activeMode))
     }
 
     private fun startForegroundWithNotification(mode: TransportMode) {
@@ -113,12 +179,7 @@ class MicForegroundService : Service() {
             nm.createNotificationChannel(channel)
         }
 
-        val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("AirMic Active (${mode.name})")
-            .setContentText("Streaming 48 kHz Opus")
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setOngoing(true)
-            .build()
+        val notif = buildNotification(mode)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
@@ -189,6 +250,7 @@ class MicForegroundService : Service() {
                             btSocketRef.set(sock)
                             outStreamRef.set(sock.outputStream)
                             connectedPeerName.set(peer)
+                            updateNotification()
                         }
                         TransportMode.USB_TCP -> {
                             val sock = Socket("127.0.0.1", AudioProtocol.DEFAULT_NET_PORT)
@@ -196,6 +258,7 @@ class MicForegroundService : Service() {
                             tcpSocketRef.set(sock)
                             outStreamRef.set(sock.getOutputStream())
                             connectedPeerName.set("USB · Windows PC")
+                            updateNotification()
                         }
                         TransportMode.WIFI_UDP -> {
                             val resolved = if (!hostIp.isNullOrBlank()) {
@@ -208,6 +271,7 @@ class MicForegroundService : Service() {
                             udpSocketRef.set(sock)
                             udpTargetRef.set(resolved)
                             connectedPeerName.set("Wi-Fi · ${resolved.first.hostAddress}")
+                            updateNotification()
                         }
                     }
 
