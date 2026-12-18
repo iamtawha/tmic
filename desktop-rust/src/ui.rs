@@ -2,6 +2,8 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, Vec2};
@@ -12,6 +14,7 @@ use crate::bt_rfcomm::{self, BtDeviceInfo};
 use crate::dsp::EqPreset;
 use crate::protocol::DEFAULT_NET_PORT;
 use crate::tray_daemon::CONTROL_IPC_ADDR;
+use crate::updater::{self, UpdateStatus, CURRENT_VERSION};
 
 const BG_CANVAS: Color32 = Color32::from_rgb(10, 12, 16);
 const BG_CARD: Color32 = Color32::from_rgb(18, 22, 31);
@@ -58,7 +61,7 @@ pub fn run_ui_client() -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("AirMic Studio")
-            .with_inner_size([420.0, 690.0])
+            .with_inner_size([420.0, 715.0])
             .with_resizable(false),
         ..Default::default()
     };
@@ -68,6 +71,7 @@ pub fn run_ui_client() -> Result<(), String> {
         reader,
         snap: RemoteSnapshot::default(),
         bt_devices: bt_rfcomm::list_paired_bt_devices(),
+        update_status: Arc::new(Mutex::new(UpdateStatus::Idle)),
     };
 
     eframe::run_native(
@@ -86,9 +90,25 @@ struct AirMicUiApp {
     reader: BufReader<TcpStream>,
     snap: RemoteSnapshot,
     bt_devices: Vec<BtDeviceInfo>,
+    update_status: Arc<Mutex<UpdateStatus>>,
 }
 
 impl AirMicUiApp {
+    fn trigger_update_check(&self) {
+        if let Ok(mut st) = self.update_status.lock() {
+            if matches!(*st, UpdateStatus::Checking) {
+                return;
+            }
+            *st = UpdateStatus::Checking;
+        }
+        let status_ref = Arc::clone(&self.update_status);
+        thread::spawn(move || {
+            let res = updater::check_latest_release();
+            if let Ok(mut st) = status_ref.lock() {
+                *st = res;
+            }
+        });
+    }
     fn send_cmd(&mut self, cmd: &str) {
         let _ = writeln!(self.writer, "{cmd}");
     }
@@ -252,31 +272,28 @@ impl eframe::App for AirMicUiApp {
                     ui.horizontal(|ui| {
                         let current_addr = self.snap.bt_addr;
                         let selected_label = if current_addr == 0 {
-                            "Select paired phone...".to_string()
+                            "Off (USB / Wi-Fi only)".to_string()
                         } else {
                             self.bt_devices
                                 .iter()
                                 .find(|d| d.addr == current_addr)
                                 .map(|d| format!("{} ({})", d.name, d.mac))
-                                .unwrap_or_else(|| "Selected".to_string())
+                                .unwrap_or_else(|| format!("Device #{current_addr}"))
                         };
-                        let mut new_addr: Option<u64> = None;
+                        let mut picked_addr = current_addr;
                         egui::ComboBox::from_id_salt("bt_device_combo")
                             .selected_text(selected_label)
                             .width(ui.available_width() - 38.0)
                             .show_ui(ui, |ui| {
-                                if ui.selectable_label(current_addr == 0, "Off (USB / Wi-Fi only)").clicked() {
-                                    new_addr = Some(0);
-                                }
+                                ui.selectable_value(&mut picked_addr, 0_u64, "Off (USB / Wi-Fi only)");
                                 for dev in &self.bt_devices {
                                     let label = format!("{} ({})", dev.name, dev.mac);
-                                    if ui.selectable_label(current_addr == dev.addr, label).clicked() {
-                                        new_addr = Some(dev.addr);
-                                    }
+                                    ui.selectable_value(&mut picked_addr, dev.addr, label);
                                 }
                             });
-                        if let Some(addr) = new_addr {
-                            self.send_cmd(&format!("BT_ADDR {addr}"));
+                        if picked_addr != current_addr {
+                            self.snap.bt_addr = picked_addr;
+                            self.send_cmd(&format!("BT_ADDR {picked_addr}"));
                         }
                         if ui
                             .add_sized([28.0, 24.0], egui::Button::new("↻"))
@@ -416,6 +433,41 @@ impl eframe::App for AirMicUiApp {
                             .size(11.0)
                             .color(TEXT_MUTED),
                     );
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("v{CURRENT_VERSION}")).size(11.0).color(TEXT_MUTED));
+                    let st = self.update_status.lock().map(|g| g.clone()).unwrap_or(UpdateStatus::Idle);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        match st {
+                            UpdateStatus::Idle => {
+                                if ui.small_button("Check for Update").clicked() {
+                                    self.trigger_update_check();
+                                }
+                            }
+                            UpdateStatus::Checking => {
+                                ui.label(RichText::new("Checking...").size(11.0).color(ACCENT_AMBER));
+                            }
+                            UpdateStatus::UpToDate => {
+                                ui.label(RichText::new("Up to date ✓").size(11.0).color(ACCENT_GREEN));
+                                if ui.small_button("Recheck").clicked() {
+                                    self.trigger_update_check();
+                                }
+                            }
+                            UpdateStatus::Available { tag, url } => {
+                                if ui.small_button(format!("Update {tag} ⬇")).clicked() {
+                                    updater::open_url(&url);
+                                }
+                            }
+                            UpdateStatus::Error(err) => {
+                                ui.label(RichText::new(err).size(10.5).color(ACCENT_RED));
+                                if ui.small_button("Retry").clicked() {
+                                    self.trigger_update_check();
+                                }
+                            }
+                        }
+                    });
                 });
             });
     }

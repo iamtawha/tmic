@@ -2,9 +2,10 @@ mod audio_out;
 mod bt_rfcomm;
 mod dsp;
 mod protocol;
-mod tray_daemon;
 mod transport;
+mod tray_daemon;
 mod ui;
+mod updater;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;

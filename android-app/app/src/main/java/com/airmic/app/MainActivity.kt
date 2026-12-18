@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.HapticFeedbackConstants
@@ -48,6 +49,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -59,6 +63,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+
+sealed interface AppUpdateState {
+    data object Idle : AppUpdateState
+    data object Checking : AppUpdateState
+    data object UpToDate : AppUpdateState
+    data class Available(val tag: String, val url: String) : AppUpdateState
+    data class Error(val msg: String) : AppUpdateState
+}
 
 enum class VolumeMuteMode(val label: String) {
     SINGLE_ANY("1× Vol +/-"),
@@ -76,6 +88,7 @@ class MainActivity : ComponentActivity() {
     private var muted by mutableStateOf(MicForegroundService.isMuted.get())
     private var pushToTalk by mutableStateOf(false)
     private var volumeMuteMode by mutableStateOf(VolumeMuteMode.DOUBLE_ANY)
+    private var updateState by mutableStateOf<AppUpdateState>(AppUpdateState.Idle)
     private var lastVolKeyCode = 0
     private var lastVolKeyTimeMs = 0L
 
@@ -107,6 +120,7 @@ class MainActivity : ComponentActivity() {
                     muted = muted,
                     pushToTalk = pushToTalk,
                     volumeMuteMode = volumeMuteMode,
+                    updateState = updateState,
                     onSelectTransport = { transportMode = it },
                     onHostIpChange = { hostIp = it },
                     onToggleStream = { toggleStreaming() },
@@ -118,6 +132,10 @@ class MainActivity : ComponentActivity() {
                     onSelectVolumeMode = { mode ->
                         volumeMuteMode = mode
                         prefs.edit().putString("vol_mute_mode", mode.name).apply()
+                    },
+                    onCheckUpdate = { checkForUpdate() },
+                    onOpenUpdateUrl = { url ->
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
                     },
                 )
             }
@@ -205,6 +223,57 @@ class MainActivity : ComponentActivity() {
             })
         }
     }
+
+    private fun checkForUpdate() {
+        if (updateState is AppUpdateState.Checking) return
+        updateState = AppUpdateState.Checking
+        val currentVer = runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.0"
+        }.getOrDefault("0.1.0")
+
+        Thread {
+            val nextState = try {
+                val conn = (URL("https://api.github.com/repos/iamtawha/tmic/releases/latest")
+                    .openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 7000
+                    readTimeout = 7000
+                    setRequestProperty("User-Agent", "AirMic-Android")
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                }
+                val code = conn.responseCode
+                if (code == 404) {
+                    AppUpdateState.UpToDate
+                } else if (code in 200..299) {
+                    val body = conn.inputStream.bufferedReader().readText()
+                    val json = JSONObject(body)
+                    val tag = json.optString("tag_name", "")
+                    val clean = tag.removePrefix("v")
+                    if (clean.isEmpty() || clean == currentVer) {
+                        AppUpdateState.UpToDate
+                    } else {
+                        var apkUrl = json.optString("html_url", "https://github.com/iamtawha/tmic/releases")
+                        val assets = json.optJSONArray("assets")
+                        if (assets != null) {
+                            for (i in 0 until assets.length()) {
+                                val a = assets.getJSONObject(i)
+                                val name = a.optString("name", "")
+                                if (name.endsWith(".apk", ignoreCase = true)) {
+                                    apkUrl = a.optString("browser_download_url", apkUrl)
+                                    break
+                                }
+                            }
+                        }
+                        AppUpdateState.Available(tag, apkUrl)
+                    }
+                } else {
+                    AppUpdateState.Error("HTTP $code")
+                }
+            } catch (_: Exception) {
+                AppUpdateState.Error("Network error")
+            }
+            runOnUiThread { updateState = nextState }
+        }.start()
+    }
 }
 
 @Composable
@@ -215,12 +284,15 @@ private fun AirMicScreen(
     muted: Boolean,
     pushToTalk: Boolean,
     volumeMuteMode: VolumeMuteMode,
+    updateState: AppUpdateState,
     onSelectTransport: (TransportMode) -> Unit,
     onHostIpChange: (String) -> Unit,
     onToggleStream: () -> Unit,
     onSetMuted: (Boolean) -> Unit,
     onTogglePtt: (Boolean) -> Unit,
     onSelectVolumeMode: (VolumeMuteMode) -> Unit,
+    onCheckUpdate: () -> Unit,
+    onOpenUpdateUrl: (String) -> Unit,
 ) {
     val view = LocalView.current
     val currentMuted by rememberUpdatedState(muted)
@@ -267,6 +339,27 @@ private fun AirMicScreen(
                         "48 kHz Opus · Low Latency",
                         color = Color(0xFF64748B),
                         fontSize = 12.sp,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    val (updText, updColor) = when (updateState) {
+                        AppUpdateState.Idle -> "Check for Update" to Color(0xFF60A5FA)
+                        AppUpdateState.Checking -> "Checking..." to Color(0xFFF59E0B)
+                        AppUpdateState.UpToDate -> "Up to date (v0.1.0) ✓" to emerald
+                        is AppUpdateState.Available -> "Update ${updateState.tag} ⬇" to emerald
+                        is AppUpdateState.Error -> "${updateState.msg} · Retry" to crimson
+                    }
+                    Text(
+                        text = updText,
+                        color = updColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.clickable {
+                            if (updateState is AppUpdateState.Available) {
+                                onOpenUpdateUrl(updateState.url)
+                            } else {
+                                onCheckUpdate()
+                            }
+                        },
                     )
                 }
 
