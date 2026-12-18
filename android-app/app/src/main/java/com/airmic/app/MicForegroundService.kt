@@ -146,7 +146,12 @@ class MicForegroundService : Service() {
             setTextViewText(R.id.notif_title, titleText)
             setTextViewText(R.id.notif_status, statusText)
             setTextColor(R.id.notif_status, statusColor)
-            setTextViewText(R.id.btn_notif_mute, if (muted) "UNMUTE" else "MUTE")
+            setTextViewText(R.id.btn_notif_mute, if (muted) "Unmute" else "Mute")
+            setInt(
+                R.id.btn_notif_mute,
+                "setBackgroundResource",
+                if (muted) R.drawable.bg_pill_red else R.drawable.bg_pill_blue,
+            )
             setOnClickPendingIntent(R.id.btn_notif_mute, muteIntent)
             setOnClickPendingIntent(R.id.btn_notif_disconnect, stopIntent)
         }
